@@ -20,12 +20,15 @@ auction house's own tabs (`/asage` opens or leaves them). The tabs lie over
 Blizzard's view without changing it: an addon that changes it stops you using
 items from your bags until `/reload`.
 
-Sage Buy has four modes, and a buy box on the right that they share:
+Sage Buy is laid out like Blizzard's Buy tab: its categories on the left, and
+the search box, **Filter** and **Search** on top. Picking an item opens a buy
+box on the right; its X gives the room back to the list. Four pages share it,
+listed under the categories:
 
-- **Search**: part of a name, or the exact name, plus category and type,
-  rarity (one, or that and better), required level, item level, lowest and
-  highest price each, usable by you, and **Deals**: only what's under a share
-  of market value (80% unless you change it).
+- **Browse**: pick a category, type part of a name, or both, then click
+  **Search**. Filter has level, item level, price each, exact name, usable by
+  you, rarity, and **Deals**: only what's under a share of market value (80%
+  unless you change it).
 - **Lists**: saved searches with a quantity. Make your own, take them from
   Profession Sage (its shopping list buttons send here when Auction Sage is
   installed), or use Auctionator's lists. **Check prices** gives the cost of
@@ -40,8 +43,7 @@ Searches that find bags get a **Slots** column, biggest first.
 Click any heading, here or on the other tabs, to sort by it, and again to
 reverse it.
 
-Vendor profit and Disenchant can be filtered by category, rarity, level and
-price too. They work from your last full scan (or shared
+The categories and Filter work on Vendor profit and Disenchant too. They work from your last full scan (or shared
 prices), because the auction house can't search by profit. Picking an item
 checks its live listings, updates the row (**gone** if the cheap ones have sold
 since the scan), and fills in how many are under the value. The game

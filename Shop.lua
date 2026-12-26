@@ -1,5 +1,7 @@
--- The Sage Buy tab: Search, Lists, Vendor profit and Disenchant on the left,
--- and the buy box, which they all share, on the right.
+-- The Sage Buy tab, laid out like Blizzard's Buy tab: its categories on the
+-- left, search box, Filter and Search on top. Below the categories: Browse,
+-- Lists, Vendor profit and Disenchant. Picking an item opens the buy box,
+-- which they all share, on the right.
 local _, ns = ...
 local AS = AuctionSageLib
 local W, Q, L, B, D, F = ns.W, ns.Query, ns.Lists, ns.Buy, ns.Disenchant, ns.Flips
@@ -45,15 +47,62 @@ local function categoryIDs(category)
   end
 end
 
--- f: { text, quality (minimum), onlyQuality (just that one), usable, class, sub, minLevel, maxLevel }
-local function makeQuery(f)
-  local FL, filters = Enum and Enum.AuctionHouseFilter, {}
-  if FL and f.quality then
-    for q = f.quality, f.onlyQuality and f.quality or 6 do
-      local v = FL[QUALITY_FILTER[q]]
-      if v then filters[#filters + 1] = v end
+-- Blizzard's own categories: { name, filters, subCategories }, up to three
+-- levels. Made from the item classes if the client has no such list.
+local ownCategories
+local function categories()
+  if type(AuctionCategories) == "table" and #AuctionCategories > 0 then return AuctionCategories end
+  if not ownCategories then
+    ownCategories = {}
+    for _, id in ipairs(classInfo and CLASSES or {}) do
+      local c = { name = classInfo(id), filters = { { classID = id } }, subCategories = {} }
+      for _, sub in ipairs(subclasses(id)) do
+        local name = subInfo and subInfo(id, sub)
+        if name then table.insert(c.subCategories, { name = name, filters = { { classID = id, subClassID = sub } } }) end
+      end
+      if c.name then table.insert(ownCategories, c) end
     end
   end
+  return ownCategories
+end
+
+-- path: the names down to a category, like { "Armor", "Plate" }.
+local function categoryAt(path)
+  local list, found = categories(), nil
+  for _, name in ipairs(path or {}) do
+    found = nil
+    for _, c in ipairs(list or {}) do if c.name == name then found = c; break end end
+    if not found then return nil end
+    list = found.subCategories
+  end
+  return found
+end
+
+local instant = C_Item and C_Item.GetItemInfoInstant or GetItemInfoInstant
+local function inCategory(itemID, category)
+  local class, sub = select(6, instant(itemID))
+  local slot
+  for _, x in ipairs(category.filters or {}) do
+    if x.classID == class and (x.subClassID == nil or x.subClassID == sub) then
+      if x.inventoryType == nil then return true end
+      slot = slot or C_Item.GetItemInventoryTypeByID and C_Item.GetItemInventoryTypeByID(itemID)
+      if slot == x.inventoryType then return true end
+    end
+  end
+  return false
+end
+
+-- f: { text, quality (minimum), hide (rarities left out), usable, path, class, sub, minLevel, maxLevel }
+local function makeQuery(f)
+  local FL, filters = Enum and Enum.AuctionHouseFilter, {}
+  local hide = f.hide or {}
+  if FL and (f.quality or next(hide)) then
+    for q = f.quality or 0, 6 do
+      local v = FL[QUALITY_FILTER[q]]
+      if v and not hide[q] then filters[#filters + 1] = v end
+    end
+  end
+  local category = categoryAt(f.path)
   if FL and f.usable and FL.UsableOnly then filters[#filters + 1] = FL.UsableOnly end
   local SO = Enum and Enum.AuctionHouseSortOrder
   return {
@@ -61,7 +110,7 @@ local function makeQuery(f)
     sorts = { { sortOrder = SO and SO.Price or 0, reverseSort = false }, { sortOrder = SO and SO.Name or 1, reverseSort = false } },
     minLevel = f.minLevel or 0, maxLevel = f.maxLevel or 0,
     filters = filters,
-    itemClassFilters = f.class and { { classID = f.class, subClassID = f.sub or nil } } or {},
+    itemClassFilters = category and category.filters or f.class and { { classID = f.class, subClassID = f.sub or nil } } or {},
   }
 end
 
@@ -95,15 +144,16 @@ function ns.Passes(r, f)
 end
 
 -- The same for Vendor profit and Disenchant, whose items come from a scan.
--- f: { quality, onlyQuality, class, minLevel, maxLevel, minPrice, maxPrice }
+-- f: { hide, path, minLevel, maxLevel, minPrice, maxPrice }
 function ns.FlipPasses(r, f)
   if f.maxPrice and r.min > f.maxPrice then return false end
   if f.minPrice and r.min < f.minPrice then return false end
+  local category = categoryAt(f.path)
+  if category and not inCategory(r.itemID, category) then return false end
   local facts = ns.ItemFacts(r.itemID)
   if not facts then return true end
-  local q, lvl = facts.q or 0, facts.lvl or 0
-  if f.quality and (q < f.quality or (f.onlyQuality and q > f.quality)) then return false end
-  if f.class and facts.class ~= f.class then return false end
+  local lvl = facts.lvl or 0
+  if f.hide and f.hide[facts.q or 0] then return false end
   if f.minLevel and lvl < f.minLevel then return false end
   if f.maxLevel and lvl > f.maxLevel then return false end
   return true
@@ -216,6 +266,7 @@ end
 function drawBuy()
   if not buy then return end
   local s = sel
+  panel:SetBoxShown(s ~= nil)
   buy.buy:Disable()
   buy.find:SetEnabled(s ~= nil and ns.isOpen)
   buy.add:SetEnabled(s ~= nil)
@@ -650,118 +701,146 @@ end
 -- Search mode
 --------------------------------------------------------------------------------
 
--- The filters down the left side, shared by Search, Vendor profit and
--- Disenchant. They're kept in f. onEnter: Enter in a box. onChange: a filter
--- that works on what's already found has changed.
-local function filterColumn(nav, y, f, onEnter, onChange)
-  local c, resets = { y = y }, {}
-  local navW = nav.width
+-- The Filter button and the menu under it, like Blizzard's, for Search, Vendor
+-- profit and Disenchant. Choices are kept in f. o: { search (has the filters
+-- only a search can use), from, to (rarities), onEnter (Enter in a box),
+-- onChange (a filter for what's already found), onLater (one the auction house
+-- applies at the next search) }.
+local MENU_W = 190
 
-  function c:Line(control, x, h)
-    control:SetPoint("TOPLEFT", x or 0, self.y)
-    self.y = self.y - h
+local function filterMenu(t, f, o)
+  -- As saved by early versions: a lowest rarity, or a single one.
+  if f.quality then
+    f.hide = {}
+    for q = 0, 5 do if q < f.quality or (f.onlyQuality and q > f.quality) then f.hide[q] = true end end
   end
+  f.quality, f.onlyQuality, f.class, f.sub = nil, nil, nil, nil
 
-  function c:Category(classes, picked)
-    local function show(p) p:SetText(f.class and classInfo and classInfo(f.class) or "Any category") end
-    local p = W.Picker(nav, navW, function()
-      local out = { { text = "Any category", value = false } }
-      for _, id in ipairs(classes) do
-        local name = classInfo and classInfo(id)
-        if name then out[#out + 1] = { text = name, value = id } end
-      end
-      return out
-    end, function(v)
-      f.class, f.sub = v or nil, nil
-      c:Show()
-      picked()
-    end)
-    self:Line(p, 0, 23)
-    resets[#resets + 1] = function() show(p) end
-    return p
-  end
+  local m = CreateFrame("Frame", nil, t.top, "BackdropTemplate")
+  local shows, y = {}, -10
+  m:SetFrameStrata("DIALOG")
+  m:EnableMouse(true)
+  W.Skin(m)
+  m:Hide()
+  local button = W.Picker(t.top, 92, function() return {} end)
+  button:SetScript("OnClick", function() m:SetShown(not m:IsShown()) end)
+  m:SetPoint("TOPLEFT", button, "BOTTOMLEFT", 0, -2)
+  -- A click anywhere else closes it.
+  pcall(m.RegisterEvent, m, "GLOBAL_MOUSE_DOWN")
+  m:SetScript("OnEvent", function()
+    if m:IsShown() and not m:IsMouseOver() and not button:IsMouseOver() then m:Hide() end
+  end)
 
-  function c:Rarity(from, to, picked)
-    local function show(p)
-      p:SetText(not f.quality and "Any rarity" or f.onlyQuality and ("Only " .. QUALITY_NAME[f.quality]) or (QUALITY_NAME[f.quality] .. " or better"))
+  local function count()
+    local n = 0
+    for _, on in ipairs({ f.minLevel or f.maxLevel or false, f.minItemLevel or f.maxItemLevel or false, f.minPrice or f.maxPrice or false,
+      f.exact or false, f.usable or false, f.deals or false, f.hide and next(f.hide) ~= nil or false }) do
+      if on then n = n + 1 end
     end
-    local p = W.Picker(nav, navW, function()
-      local better, only = { { text = "Any rarity", value = false } }, {}
-      for q = from, to do
-        local color = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
-        local name = (color and color.hex or "|cffffffff") .. QUALITY_NAME[q] .. "|r"
-        better[#better + 1] = { text = name .. " or better", value = { q = q } }
-        only[#only + 1] = { text = "Only " .. name, value = { q = q, only = true } }
-      end
-      for _, o in ipairs(only) do better[#better + 1] = o end
-      return better
-    end, function(v)
-      f.quality, f.onlyQuality = v and v.q or nil, v and v.only or nil
-      c:Show()
-      picked()
-    end)
-    self:Line(p, 0, 23)
-    resets[#resets + 1] = function() show(p) end
-    return p
+    button:SetText(n > 0 and ("Filter (%d)"):format(n) or "Filter")
   end
+  local function changed() count(); o.onChange() end
+  local function later() count(); (o.onLater or o.onChange)() end
 
+  local function put(control, x, h)
+    control:SetPoint("TOPLEFT", x, y)
+    y = y - h
+  end
+  local function head(text) put(W.Label(m, text, "GameFontNormal"), 12, 17) end
   -- Two numbers, lowest and highest, kept in f[lowKey] and f[highKey].
-  function c:Range(label, tip, lowKey, highKey)
-    local fs = W.Label(nav, label)
-    fs:SetPoint("TOPLEFT", 2, self.y - 5)
+  local function range(title, tip, lowKey, highKey, apply)
+    head(title)
     for i, key in ipairs({ lowKey, highKey }) do
-      local e = W.Edit(nav, 26, onEnter)
-      e:SetPoint("TOPLEFT", navW - (i == 1 and 66 or 28), self.y)
+      local e = W.Edit(m, 36, o.onEnter)
+      e:SetPoint("TOPLEFT", i == 1 and 18 or 72, y)
       e:SetNumeric(true)
       e:SetScript("OnTextChanged", function(_, user)
         if not user then return end
         f[key] = W.Number(e)
-        onChange()
+        apply()
       end)
       W.Tip(e, tip)
-      resets[#resets + 1] = function() e:SetText(f[key] or "") end
+      shows[#shows + 1] = function() e:SetText(f[key] or "") end
     end
-    self.y = self.y - 22
+    local dash = W.Label(m, "-")
+    dash:SetPoint("TOPLEFT", 60, y - 5)
+    y = y - 26
+  end
+  local function check(text, key, apply)
+    local c = W.Check(m, text, function(on) f[key] = on or nil; apply() end)
+    put(c, 10, 21)
+    shows[#shows + 1] = function() c:SetChecked(f[key]) end
+    return c
   end
 
-  function c:Price(label, tip, key)
-    self:Line(W.Label(nav, label), 2, 13)
-    local m
-    m = W.MoneyEdit(nav, onEnter, function()
-      f[key] = m:GetCopper()
-      onChange()
+  range("Level Range", "Required level, lowest and highest.", "minLevel", "maxLevel", later)
+  if o.search then range("Item Level", "Item level, lowest and highest.", "minItemLevel", "maxItemLevel", changed) end
+  head("Price Each")
+  for _, x in ipairs({ { "minPrice", "Leave out anything cheaper than this for one.", "at least" },
+    { "maxPrice", "Leave out anything that costs more than this for one.", "at most" } }) do
+    local key, e = x[1], nil
+    e = W.MoneyEdit(m, o.onEnter, function() f[key] = e:GetCopper(); changed() end)
+    e:Tip(x[2])
+    local l = W.Label(m, x[3])
+    l:SetPoint("TOPLEFT", 14, y - 5)
+    put(e, 58, 23)
+    shows[#shows + 1] = function() e:SetCopper(f[key]) end
+  end
+  y = y - 3
+  if o.search then
+    check("Exact Name Only", "exact", changed)
+    check("Usable Only", "usable", later)
+    local deals = check("Deals, under", "deals", changed)
+    W.Tip(deals, "Only show items whose lowest price is under this share of the market value from your scans or shared prices.")
+    local pct = W.Edit(m, 24, o.onEnter)
+    pct:SetPoint("LEFT", deals.label, "RIGHT", 8, 0)
+    pct:SetNumeric(true)
+    pct:SetScript("OnTextChanged", function(_, user)
+      if not user then return end
+      f.dealPct = W.Number(pct)
+      changed()
     end)
-    m:Tip(tip)
-    self:Line(m, 2, 21)
-    resets[#resets + 1] = function() m:SetCopper(f[key]) end
+    W.Label(m, "%"):SetPoint("LEFT", pct, "RIGHT", 2, 0)
+    shows[#shows + 1] = function() pct:SetText(tostring(f.dealPct or DEAL_PCT)) end
+    y = y - 5
   end
-
-  function c:Prices()
-    self:Price("Lowest price each", "Leave out anything cheaper than this for one.", "minPrice")
-    self:Price("Highest price each", "Leave out anything that costs more than this for one.", "maxPrice")
+  head("Rarity")
+  for q = o.from, o.to do
+    local color = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
+    local c = W.Check(m, (color and color.hex or "|cffffffff") .. QUALITY_NAME[q] .. "|r", function(on)
+      f.hide = f.hide or {}
+      f.hide[q] = not on or nil
+      later()
+    end)
+    c.rarity = q
+    put(c, 10, 21)
+    shows[#shows + 1] = function() c:SetChecked(not (f.hide and f.hide[q])) end
   end
+  y = y - 5
+  put(W.Button(m, "Clear filters", MENU_W - 24, function()
+    for _, k in ipairs({ "minLevel", "maxLevel", "minItemLevel", "maxItemLevel", "minPrice", "maxPrice", "exact", "usable", "deals", "dealPct", "hide" }) do f[k] = nil end
+    m:Refresh()
+    changed()
+  end), 12, 30)
+  m:SetSize(MENU_W, -y)
 
-  function c:Clear(cleared)
-    self.y = self.y - 2
-    self:Line(W.Button(nav, "Clear filters", navW, function()
-      for k in pairs(f) do f[k] = nil end
-      c:Show()
-      cleared()
-    end), 0, 24)
+  function m:Refresh()
+    for _, show in ipairs(shows) do show() end
+    count()
   end
-
-  -- Puts what f says into the controls.
-  function c:Show() for _, show in ipairs(resets) do show() end end
-  return c
+  m:Refresh()
+  t.filterMenu = m
+  return button
 end
 
-local function readSearch()
-  local f, t = ns.db.search, searchTab
-  f.text = W.Text(t.name)
-  f.dealPct = W.Number(t.dealPct) or DEAL_PCT
+local function emptyText()
+  local t = searchTab
+  t.empty:SetText(#shown > 0 and "" or t.searched and "No items found."
+    or "Tip: Pick a category or type a name, then click Search. Click an item to see its price and buy it.")
 end
 
 local function showFound()
+  emptyText()
   if not searchTab.searched then return end
   local hidden = #results - #shown
   status(("%d found"):format(#shown) .. (hidden > 0 and gray((" (%d more hidden by your filters)"):format(hidden)) or ""))
@@ -773,7 +852,8 @@ local function refilter()
 end
 
 local function runSearch()
-  readSearch()
+  ns.db.search.text = W.Text(searchTab.name)
+  searchTab.filterMenu:Hide()
   if not ns.isOpen then return status("Open the auction house first.") end
   pricing = nil
   status("Searching...")
@@ -786,76 +866,45 @@ local function runSearch()
   end)
 end
 
--- A mode's own parts: t.top (the bar beside the portrait), t.nav (under the
--- mode buttons) and t.list. t itself holds its widgets.
+-- What a list says while it's empty, in the middle like Blizzard's tip.
+local function emptyLabel(t)
+  local l = W.Label(t.list, "", "GameFontNormal")
+  l:SetPoint("TOPLEFT", 50, -64)
+  l:SetPoint("TOPRIGHT", -50, -64)
+  l:SetJustifyH("CENTER")
+  return l
+end
+
+-- A mode's own parts: t.top (the bar beside the portrait) and t.list. t
+-- itself holds its widgets.
 
 local function buildSearch(t)
   searchTab = t
   local f = ns.db.search
 
-  t.name = W.Edit(t.top, 260, runSearch, "SearchBoxTemplate")
+  t.name = W.Edit(t.top, 290, runSearch, "SearchBoxTemplate")
   t.name.takesItems = true
-  t.name:SetPoint("LEFT", 8, 0)
+  t.name:SetPoint("LEFT", 92, 0)
   W.Tip(t.name, "Part of an item's name. Shift-click an item to fill it in.")
-  t.exact = W.Check(t.top, "Exact name", function(on) f.exact = on; refilter() end)
-  t.exact:SetPoint("LEFT", t.name, "RIGHT", 10, 0)
-  t.usable = W.Check(t.top, "Usable by me", function(on) f.usable = on end)
-  t.usable:SetPoint("LEFT", t.exact.label, "RIGHT", 12, -1)
-  t.go = W.Button(t.top, "Search", 110, runSearch)
+  t.go = W.Button(t.top, "Search", 128, runSearch)
   t.go:SetPoint("RIGHT", 0, 0)
-
-  local nav = t.nav
-  local c = filterColumn(nav, 0, f, runSearch, refilter)
-  t.filters = c
-  c:Line(W.Label(nav, "Filters", "GameFontNormalSmall"), 2, 14)
-  local function nothing() end -- the auction house applies these, at the next search
-  c:Category(CLASSES, function() t.showType() end)
-  t.sub = W.Picker(nav, nav.width, function()
-    local out = { { text = "Any type", value = false } }
-    for _, sub in ipairs(f.class and subclasses(f.class) or {}) do
-      local name = subInfo and subInfo(f.class, sub)
-      if name then out[#out + 1] = { text = name, value = sub } end
-    end
-    return out
-  end, function(v) f.sub = v or nil; t.showType() end)
-  c:Line(t.sub, 0, 23)
-  function t.showType()
-    t.sub:SetText(f.class and f.sub and subInfo and subInfo(f.class, f.sub) or "Any type")
-    t.sub:SetEnabled(f.class ~= nil)
-  end
-  c:Rarity(0, 5, nothing)
-  c:Range("Level", "Required level, lowest and highest.", "minLevel", "maxLevel")
-  c:Range("Item level", "Item level, lowest and highest.", "minItemLevel", "maxItemLevel")
-  c:Prices()
-  t.deals = W.Check(nav, "Deals, under", function(on) f.deals = on; refilter() end)
-  t.dealPct = W.Edit(nav, 24, function() readSearch(); refilter() end)
-  t.dealPct:SetPoint("LEFT", t.deals.label, "RIGHT", 8, 0)
-  local pct = W.Label(nav, "%")
-  pct:SetPoint("LEFT", t.dealPct, "RIGHT", 2, 0)
-  c:Line(t.deals, -2, 22)
-  W.Tip(t.deals, "Only show items whose lowest price is under this share of the market value from your scans or shared prices.")
-  local function showRest()
-    t.name:SetText(f.text or "")
-    t.exact:SetChecked(f.exact)
-    t.usable:SetChecked(f.usable)
-    t.deals:SetChecked(f.deals)
-    t.dealPct:SetText(tostring(f.dealPct or DEAL_PCT))
-    t.showType()
-  end
-  c:Clear(function() showRest(); refilter() end)
+  t.filter = filterMenu(t, f, { search = true, from = 0, to = 5, onEnter = runSearch, onChange = refilter,
+    onLater = function() status(gray("Click Search to use that filter.")) end })
+  t.filter:SetPoint("RIGHT", t.go, "LEFT", -8, 0)
+  t.empty = emptyLabel(t)
 
   local function resultTable(bags, sortName, default)
     local columns = {
-      { title = "Item", width = 0, icon = true, key = "name", value = function(r) return nameOf(r.key) end },
-      { title = "For sale", width = 66, justify = "RIGHT", key = "qty", desc = true, value = function(r) return r.qty end },
-      { title = "Lowest", width = 98, justify = "RIGHT", money = true, key = "price", value = function(r) return r.min end },
-      { title = "Market", width = 62, justify = "RIGHT", key = "pct", value = function(r)
+      { title = "Name", at = 2, width = 0, icon = true, key = "name", value = function(r) return nameOf(r.key) end },
+      { title = "Available", at = 5, width = 74, justify = "RIGHT", key = "qty", desc = true, value = function(r) return r.qty end },
+      { title = "Price", at = 1, width = 104, justify = "RIGHT", money = true, key = "price", value = function(r) return r.min end },
+      { title = "Market", at = 4, width = 62, justify = "RIGHT", key = "pct", value = function(r)
         local market = marketOf(r.itemID)
         return market and market > 0 and r.min / market or nil
       end },
     }
     if bags then
-      columns[5] = { title = "Slots", width = 48, justify = "RIGHT", key = "slots", desc = true, value = function(r) return ns.BagSlots(r.key) end }
+      columns[5] = { title = "Slots", at = 3, width = 48, justify = "RIGHT", key = "slots", desc = true, value = function(r) return ns.BagSlots(r.key) end }
     end
     local made = W.Table(t.list, t.list.size, columns, function(row, r)
       local info = Q.KeyInfo(r.key)
@@ -884,8 +933,9 @@ local function buildSearch(t)
   t.bagTable:Hide()
   t.table = t.plainTable
 
-  c:Show()
-  showRest()
+  t.tables = { t.plainTable, t.bagTable }
+  t.name:SetText(f.text or "")
+  emptyText()
 end
 
 --------------------------------------------------------------------------------
@@ -952,19 +1002,18 @@ local function buildLists(t)
   end)
   t.export:SetPoint("LEFT", t.import, "RIGHT", 2, 0)
 
-  local nav = t.nav
-  local head = W.Label(nav, "Add to this list", "GameFontNormalSmall")
-  head:SetPoint("TOPLEFT", 2, 0)
-  t.item = W.Edit(nav, nav.width - 8, function() t.set:Click() end)
+  local add = W.Label(t.list, "Add to this list")
+  add:SetPoint("BOTTOMLEFT", 8, 33)
+  t.item = W.Edit(t.list, 150, function() t.set:Click() end)
   t.item.takesItems = true
-  t.item:SetPoint("TOPLEFT", 6, -16)
+  t.item:SetPoint("LEFT", add, "RIGHT", 12, 0)
   W.Tip(t.item, "The exact item name. Shift-click an item to fill it in.")
-  local many = W.Label(nav, "How many")
-  many:SetPoint("TOPLEFT", 2, -45)
-  t.qty = W.Edit(nav, 50, function() t.set:Click() end)
-  t.qty:SetPoint("TOPRIGHT", -2, -40)
+  local many = W.Label(t.list, "How many")
+  many:SetPoint("LEFT", t.item, "RIGHT", 8, 0)
+  t.qty = W.Edit(t.list, 34, function() t.set:Click() end)
+  t.qty:SetPoint("LEFT", many, "RIGHT", 10, 0)
   W.Tip(t.qty, "How many you want.")
-  t.set = W.Button(nav, "Add", nav.width, function()
+  t.set = W.Button(t.list, "Add", 46, function()
     local list = currentList()
     if not (list and list.mine) then return end
     local entry, err = L.Put(list.mine, { text = W.Text(t.item), exact = true, qty = W.Number(t.qty) })
@@ -972,14 +1021,14 @@ local function buildLists(t)
     t.item:SetText(""); t.qty:SetText("")
     drawList()
   end)
-  t.set:SetPoint("TOPLEFT", 0, -64)
+  t.set:SetPoint("LEFT", t.qty, "RIGHT", 6, 0)
   W.Tip(t.set, "Add the item, or change how many if it's already on the list.")
   t.check = W.Button(t.top, "Check prices", 110, priceAll)
   t.check:SetPoint("RIGHT", 0, 0)
   W.Tip(t.check, "Look up what everything left on the list costs.")
 
-  t.table = W.Table(t.list, { width = t.list.size.width, height = t.list.size.height - 26 }, {
-    { title = "Item", width = 0, icon = true, key = "name", value = function(e) return L.Name(e) end },
+  t.table = W.Table(t.list, { width = t.list.size.width, height = t.list.size.height - 54 }, {
+    { title = "Name", width = 0, icon = true, key = "name", value = function(e) return L.Name(e) end },
     { title = "Want", width = 42, justify = "RIGHT", key = "want", desc = true, value = function(e) return e.qty end },
     { title = "Left", width = 42, justify = "RIGHT", key = "left", desc = true, value = function(e) return L.Left(t.table.listKey, e) end },
     { title = "Each", width = 92, justify = "RIGHT", money = true, key = "each", value = function(e) return stateOf(t.table.listKey, e).each end },
@@ -1014,6 +1063,7 @@ local function buildLists(t)
     end
     selectEntry(list, e)
   end, "lists")
+  t.tables = { t.table }
   t.table:SetPoint("TOPLEFT", 0, 0)
 
   t.total = W.Label(t.list, "")
@@ -1036,13 +1086,13 @@ end
 
 local FLIPS = {
   vendor = {
-    intro = "Sells to a vendor for more than its price in your last scan.",
-    classes = CLASSES, rarity = { 0, 5 },
+    intro = "Finds items that sell to a vendor for more than their price in your last scan. Click Find to start.",
+    rarity = { 0, 5 },
     worthTitle = "Vendor pays", profit = "Profit if sold to a vendor",
   },
   disenchant = {
-    intro = "Its disenchanting materials are worth more than its price in your last scan.",
-    classes = { 2, 4 }, rarity = { 2, 4 },
+    intro = "Finds gear whose disenchanting materials are worth more than its price in your last scan. Click Find to start.",
+    rarity = { 2, 4 },
     worthTitle = "Disenchant", profit = "Profit if disenchanted",
   },
 }
@@ -1050,10 +1100,8 @@ local FLIPS = {
 local function buildFlip(kind, t)
   local cfg = FLIPS[kind]
   flipTabs[kind] = t
-  local intro = W.Label(t.nav, cfg.intro)
-  intro:SetPoint("TOPLEFT", 2, -2)
-  intro:SetWidth(t.nav.width - 4)
-  intro:SetTextColor(0.75, 0.75, 0.75)
+  t.empty = emptyLabel(t)
+  t.empty:SetText(cfg.intro)
 
   local f = ns.db["flipFilter_" .. kind] or {}
   ns.db["flipFilter_" .. kind] = f
@@ -1062,20 +1110,15 @@ local function buildFlip(kind, t)
     local pass = {}
     for _, r in ipairs(t.items) do if ns.FlipPasses(r, f) then pass[#pass + 1] = r end end
     t.table:SetItems(pass)
+    t.empty:SetText(#pass > 0 and "" or "No items found.")
     local key = AS.HomeKey()
     local scan = key and ns.db.scans[key]
     local hidden = #t.items - #pass
     t.progress:SetText(("%d found"):format(#pass) .. gray((hidden > 0 and (" (%d hidden by filters)"):format(hidden) or "")
       .. (scan and (", scan " .. AS.Ago(scan.t)) or "")))
   end
-  local c = filterColumn(t.nav, -44, f, function() t.find:Click() end, refilter)
-  c:Line(W.Label(t.nav, "Filters", "GameFontNormalSmall"), 2, 14)
-  c:Category(cfg.classes, refilter)
-  c:Rarity(cfg.rarity[1], cfg.rarity[2], refilter)
-  c:Range("Level", "Required level, lowest and highest.", "minLevel", "maxLevel")
-  c:Prices()
-  c:Clear(refilter)
-  c:Show()
+  t.f, t.refilter = f, refilter
+  t.filter = filterMenu(t, f, { from = cfg.rarity[1], to = cfg.rarity[2], onEnter = function() t.find:Click() end, onChange = refilter })
 
   local ml = W.Label(t.top, "Least profit each")
   ml:SetPoint("LEFT", 2, 0)
@@ -1087,15 +1130,18 @@ local function buildFlip(kind, t)
   t.minProfit:Tip("Leave out smaller profits.")
   t.progress = W.Label(t.top, "")
   t.progress:SetPoint("LEFT", t.minProfit, "RIGHT", 14, 0)
-  t.progress:SetPoint("RIGHT", -120, 0)
+  t.progress:SetPoint("RIGHT", t.filter, "LEFT", -8, 0)
+  t.progress:SetWordWrap(false)
 
-  t.find = W.Button(t.top, "Find", 110, function()
+  t.find = W.Button(t.top, "Find", 128, function()
     local minProfit = t.minProfit:GetCopper() or 0
     ns.db["flipMin_" .. kind] = minProfit
     if not F.HasPrices() then return status("No prices yet: click Scan prices at the top first.") end
     status("")
     t.items = nil
     t.table:SetItems({})
+    t.empty:SetText("")
+    t.filterMenu:Hide()
     F.Find(kind, math.max(1, minProfit), function(done, total, loading)
       t.progress:SetText(gray((loading and "Loading item details %d of %d" or "Checking %d of %d items"):format(done, total)))
     end, function(found, loading)
@@ -1105,10 +1151,11 @@ local function buildFlip(kind, t)
     end)
   end)
   t.find:SetPoint("RIGHT", 0, 0)
+  t.filter:SetPoint("RIGHT", t.find, "LEFT", -8, 0)
 
   t.table = W.Table(t.list, t.list.size, {
-    { title = "Item", width = 0, icon = true, key = "name", value = function(r) return (ns.ItemInfo(r.itemID)) end },
-    { title = "Lowest", width = 94, justify = "RIGHT", money = true, key = "min", value = function(r) return r.min end },
+    { title = "Name", at = 2, width = 0, icon = true, key = "name", value = function(r) return (ns.ItemInfo(r.itemID)) end },
+    { title = "Price", at = 1, width = 94, justify = "RIGHT", money = true, key = "min", value = function(r) return r.min end },
     { title = cfg.worthTitle, width = 94, justify = "RIGHT", money = true, key = "worth", desc = true, value = function(r) return r.worth end },
     { title = "Profit", width = 94, justify = "RIGHT", money = true, key = "profit", desc = true, value = function(r) return r.profit end },
   }, function(row, r)
@@ -1127,6 +1174,7 @@ local function buildFlip(kind, t)
   end, function(r)
     choose({ key = Q.KeyFor(r.itemID), itemID = r.itemID, qty = 1, row = r, below = r.worth, belowWhat = cfg.profit })
   end, kind, { key = "profit", desc = true })
+  t.tables = { t.table }
   t.table:SetPoint("TOPLEFT", 0, 0)
   if kind == "disenchant" then t.table.extraTooltip = function(tip, r) D.Explain(tip, r.itemID) end end
 end
@@ -1142,7 +1190,19 @@ local function buildBuy(b, width)
   b.icon:SetPoint("TOPLEFT", 4, -8)
   b.name = W.Label(b, "", "GameFontNormal")
   b.name:SetPoint("TOPLEFT", 42, -8)
-  b.name:SetWidth(width - 46)
+  b.name:SetWidth(width - 66)
+  local close = CreateFrame("Button", nil, b, "UIPanelCloseButton")
+  close:SetSize(22, 22)
+  close:SetPoint("TOPRIGHT", 3, 3)
+  close:SetScript("OnClick", function()
+    if B.Pending() then return status("Finish or cancel the purchase first.") end
+    sel = nil
+    for _, m in pairs(modes) do
+      for _, x in ipairs(m.tables) do x.selected = nil; x:Draw() end
+    end
+    drawBuy()
+  end)
+  W.Tip(close, "Close this and show the whole list.")
   b.from = W.Label(b, "")
   b.from:SetPoint("TOPLEFT", 4, -46)
   b.from:SetWidth(width - 8)
@@ -1207,37 +1267,105 @@ end
 --------------------------------------------------------------------------------
 
 local MODES = {
-  { key = "search", name = "Search" },
+  { key = "search", name = "Browse" },
   { key = "lists", name = "Lists" },
   { key = "vendor", name = "Vendor profit" },
   { key = "disenchant", name = "Disenchant" },
 }
 
+-- The categories: a click opens one, a second click closes it. They choose
+-- what to search for, and narrow down Vendor profit and Disenchant.
+local ROW_H = 21
+local drawTree
+
+local function treeFilter()
+  local flip = flipTabs[ns.db.mode]
+  return flip and flip.f or ns.db.search, flip
+end
+
+local function buildTree(nav, width, nRows, showSearch)
+  local rows, offset, lines = {}, 0, {}
+  local function pick(line)
+    local f, flip = treeFilter()
+    local path = {}
+    for i, name in ipairs(line.path) do path[i] = name end
+    if line.chosen then table.remove(path) end
+    f.path = #path > 0 and path or nil
+    if flip then flip.refilter() else showSearch() end
+    drawTree()
+  end
+  for i = 1, nRows do
+    rows[i] = W.NavButton(nav, "", width, function(self) pick(self.line) end)
+    rows[i]:SetPoint("TOPLEFT", 6, -6 - (i - 1) * ROW_H)
+    rows[i]:EnableMouseWheel(true)
+    rows[i]:SetScript("OnMouseWheel", function(_, delta) offset = offset - delta * 2; drawTree() end)
+  end
+  local more = W.Label(nav, "")
+  more:SetPoint("TOPRIGHT", nav, "TOPLEFT", width + 2, -6 - nRows * ROW_H)
+  more:SetTextColor(0.6, 0.6, 0.6)
+
+  function drawTree()
+    lines = {}
+    local open = treeFilter().path or {}
+    local function add(list, level, parent)
+      for _, c in ipairs(list) do
+        local first = c.filters and c.filters[1]
+        if first and c.name and (ns.db.mode ~= "disenchant" or first.classID == 2 or first.classID == 4) then
+          local path = {}
+          for i, name in ipairs(parent) do path[i] = name end
+          path[level] = c.name
+          local onPath = open[level] == c.name
+          lines[#lines + 1] = { name = c.name, level = level, path = path, chosen = onPath and #open == level }
+          if onPath and c.subCategories then add(c.subCategories, level + 1, path) end
+        end
+      end
+    end
+    add(categories(), 1, {})
+    offset = math.max(0, math.min(#lines - nRows, offset))
+    more:SetText(#lines > nRows and "scroll for more" or "")
+    for i, b in ipairs(rows) do
+      local line = lines[i + offset]
+      b.line = line
+      b:SetShown(line ~= nil)
+      if line then
+        b.text = line.name
+        b.label:SetText(line.name)
+        b:SetLevel(line.level)
+        b:SetSelected(line.chosen)
+      end
+    end
+  end
+end
+
 local function showMode(key)
   if not modes[key] then key = "search" end
   ns.db.mode = key
   for k, m in pairs(modes) do
-    for _, part in ipairs({ m.top, m.nav, m.list }) do part:SetShown(k == key) end
+    if m.filterMenu then m.filterMenu:Hide() end
+    for _, part in ipairs({ m.top, m.list }) do part:SetShown(k == key) end
     m.button:SetSelected(k == key)
   end
   status("")
   if key == "lists" then drawList() end
+  drawTree()
 end
 
 ns.AddPanel("shop", function(p)
   panel = p
   ns.Layout(p, true)
   local navW = p.nav.inner.width - 4
+  local modesY = -(p.nav.inner.height - 80 - #MODES * 22) -- just above Settings
+  local line = p.nav:CreateTexture(nil, "ARTWORK")
+  line:SetColorTexture(0.6, 0.5, 0.3, 0.5)
+  line:SetSize(navW, 1)
+  line:SetPoint("TOPLEFT", 6, modesY + 5)
+  buildTree(p.nav, navW, math.floor((-modesY - 6 - 18) / ROW_H), function() showMode("search") end)
   for i, m in ipairs(MODES) do
     local b = W.NavButton(p.nav, m.name, navW, function() showMode(m.key) end)
-    b:SetPoint("TOPLEFT", 6, -6 - (i - 1) * 22)
+    b:SetPoint("TOPLEFT", 6, modesY - (i - 1) * 22)
     local mode = { button = b }
     mode.top = CreateFrame("Frame", nil, p.top)
     mode.top:SetAllPoints()
-    mode.nav = CreateFrame("Frame", nil, p.nav)
-    mode.nav:SetPoint("TOPLEFT", 6, -6 - #MODES * 22 - 8)
-    mode.nav:SetSize(navW, 260)
-    mode.nav.width = navW
     mode.list = CreateFrame("Frame", nil, p.list)
     mode.list:SetPoint("TOPLEFT", 4, -4)
     mode.list:SetPoint("BOTTOMRIGHT", -4, 4)
@@ -1254,6 +1382,12 @@ ns.AddPanel("shop", function(p)
   box:SetPoint("BOTTOMRIGHT", -4, 4)
   buildBuy(box, p.box.inner.width)
 
+  p.onResize = function(width)
+    for _, m in pairs(modes) do
+      for _, x in ipairs(m.tables) do x:SetTableWidth(width) end
+    end
+  end
+  p.boxShown = true
   showMode(ns.db.mode or "search")
   drawBuy()
 end)

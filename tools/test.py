@@ -221,6 +221,15 @@ total, got, top, picks = ns.Query.Cost(items, 2, False)
 assert (total, got, len(picks)) == (400, 3, 2), "whole auctions, never your own"
 print("parsing, money and costs: ok")
 
+L.execute("""
+  AuctionCategories = {
+    { name = "Armor", filters = { { classID = 4 } }, subCategories = {
+      { name = "Cloth", filters = { { classID = 4, subClassID = 1 } } }, { name = "Plate", filters = { { classID = 4, subClassID = 4 } } } } },
+    { name = "Weapons", filters = { { classID = 2 } } },
+    { name = "Trade Goods", filters = { { classID = 7 } } },
+    { name = "WoW Token" },
+  }
+""")
 # 2. Open the auction house: our tabs are in its tab row.
 L.execute("""
   AuctionHouseFrame = widget(UIParent)
@@ -282,19 +291,31 @@ assert not any(x.startswith("confirm") for x in calls()), "nothing bought withou
 c.Hide(c); g.money = 1000000; calls()
 print("lists: Profession Sage's list priced by item ID, bought with a confirmed total, moved to the next item")
 
+def nav_box(): return L.eval("function(b) return b.parent.parent end")(g.find(win, lambda w: w.text == "Find in Buy tab"))
+assert nav_box().shown, "picking an item opened the buy box"
+# Its X closes it, and the list gets the room.
+g.button(win, "Browse").Click(g.button(win, "Browse"))
+closer = g.find(nav_box(), lambda w: bool(w.scripts.OnClick and w.scripts.OnEnter and not w.text))
+closer.scripts.OnClick(closer)
+
 # 6. Searching with filters, and a deal from your own scan's market value.
 g.AuctionSageDB.scans["us:111"] = L.eval('{ t = 0, items = "2770,1000,2000,500;2772,4000,4000,30;9999,1000,1000,2;6256,500,500,2;11083,1000,1000,50;11082,3000,3000,20;11084,8000,8000,5;" }')
 g.AuctionSageLib.ForgetCache("us:111")
-g.button(win, "Search").Click(g.button(win, "Search"))
+assert not nav_box().shown, "no buy box until you pick something"
 name_box = g.find(win, lambda w: w.takesItems and w.IsVisible(w))
 go = g.button(name_box.parent, "Search")
 name_box.SetText(name_box, "ore"); go.Click(go); g.advance(1)
 assert g.label(win, "^2 found"), g.label(win, "found")
+def open_filter():
+    b = g.find(win, lambda w: bool(w.scripts.OnClick and w.IsVisible(w) and type(w.text) is str and w.text.startswith("Filter")))
+    b.scripts.OnClick(b); return b
+fb = open_filter()
 deals = g.find(win, lambda w: w.label and w.label.text == "Deals, under")
 deals.SetChecked(deals, True); deals.scripts.OnClick(deals)
+assert fb.text == "Filter (1)", fb.text
 assert g.row(win, "Copper Ore") and not g.row(win, "Iron Ore"), "deals hide what isn't cheap"
 deals.SetChecked(deals, False); deals.scripts.OnClick(deals)
-exact = g.find(win, lambda w: w.label and w.label.text == "Exact name")
+exact = g.find(win, lambda w: w.label and w.label.text == "Exact Name Only")
 name_box.SetText(name_box, "iron ore"); exact.SetChecked(exact, True); exact.scripts.OnClick(exact)
 go.Click(go); g.advance(1)
 assert g.row(win, "Iron Ore") and not g.row(win, "Copper Ore"), "exact name"
@@ -303,20 +324,21 @@ exact.SetChecked(exact, False); exact.scripts.OnClick(exact)
 # Headings sort; again reverses. The coins of an amount are split up.
 def heading(title): return g.find(win, lambda w: w.key and w.label and w.label.text == title and w.IsVisible(w))
 def order():
-    t = heading("Item").parent
+    t = heading("Name").parent
     return [r.cells[1].text for r in t.rows.values() if r.item and r.IsVisible(r)]
 def click(w): w.scripts.OnClick(w)
 name_box.SetText(name_box, "ore"); go.Click(go); g.advance(1)
 assert order() == ["Copper Ore", "Iron Ore"], order()
-click(heading("Lowest")); assert order() == ["Iron Ore", "Copper Ore"], "clicking the sorted heading reverses it"
-click(heading("Item")); assert order() == ["Copper Ore", "Iron Ore"], order()
-click(heading("Item")); assert order() == ["Iron Ore", "Copper Ore"], order()
-click(heading("Lowest")); assert order() == ["Copper Ore", "Iron Ore"], order()
+click(heading("Price")); assert order() == ["Iron Ore", "Copper Ore"], "clicking the sorted heading reverses it"
+click(heading("Name")); assert order() == ["Copper Ore", "Iron Ore"], order()
+click(heading("Name")); assert order() == ["Iron Ore", "Copper Ore"], order()
+click(heading("Price")); assert order() == ["Copper Ore", "Iron Ore"], order()
 import re
 shown_coins = [re.sub(r"\|c\w{8}|\|r|\|T.*?\|t", "", x.text) for x in g.row(win, "Iron Ore").coins[3].values()]
 assert g.row(win, "Iron Ore").amounts[3] == 4000 and shown_coins == ["", "40", "0"], shown_coins
 
 # Coin boxes: gold, silver and copper add up, and typing filters at once.
+open_filter()
 prices = []
 g.find(win, lambda w: (prices.append(w) if w.boxes and w.IsVisible(w) else None) and False)
 low, high = prices
@@ -335,12 +357,28 @@ L.execute("""
   local AH, send = C_AuctionHouse, C_AuctionHouse.SendBrowseQuery
   AH.SendBrowseQuery = function(q) lastQuery = q; return send(q) end
 """)
-def rarity(text): return g.find(win, lambda w: w.scripts.OnClick and w.IsVisible(w) and w.text == text)
-g.pick(rarity("Any rarity"), "Only ")
-assert g.AuctionSageDB.search.onlyQuality and g.AuctionSageDB.search.quality == 0
+L.execute("""
+  local E = {}
+  for i, q in ipairs({ "Poor", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Artifact" }) do E[q .. "Quality"] = 100 + i - 1 end
+  Enum.AuctionHouseFilter = E
+""")
+def rarity(q): return g.find(win, lambda w: bool(w.rarity == q and w.IsVisible(w)))
+def untick(q): r = rarity(q); r.SetChecked(r, False); r.scripts.OnClick(r)
+untick(0); untick(3)
 name_box.SetText(name_box, "ore"); go.Click(go); g.advance(1)
-click(clear)
-assert rarity("Any rarity"), "rarity cleared"
+assert list(g.lastQuery.filters.values()) == [101, 102, 104, 105, 106], "every rarity still ticked"
+assert not clear.IsVisible(clear), "searching closes the menu"
+open_filter(); click(clear)
+assert rarity(3).GetChecked(rarity(3)) and fb.text == "Filter", "rarity cleared"
+# Categories like Blizzard's: open one, then one inside it; a second click closes.
+def cat(name): return g.find(win, lambda w: bool(w.line and w.IsVisible(w) and w.text == name))
+assert cat("Trade Goods") and not cat("Cloth")
+click(cat("Armor")); click(cat("Cloth"))
+go.Click(go); g.advance(1)
+assert g.lastQuery.itemClassFilters[1].subClassID == 1 and g.lastQuery.itemClassFilters[1].classID == 4
+click(cat("Cloth")); assert cat("Cloth") and list(g.AuctionSageDB.search.path.values()) == ["Armor"]
+click(cat("Armor")); assert not cat("Cloth") and g.AuctionSageDB.search.path is None
+open_filter()
 L.execute("""
   for id, n in pairs({ [4496] = 6, [4500] = 16, [4498] = 8 }) do
     names[id] = "Test Pouch " .. id; details[id] = { 1, 0, 0, 1 }; listings[id] = { { id = id, price = id, qty = 1 } }
@@ -410,11 +448,13 @@ assert g.label(win, "Profit if disenchanted: .*%d" % (int(value) - 1000)), g.lab
 def flip(**kw): return L.table_from(kw)
 r = flip(itemID=9999, min=1000)
 F = ns.FlipPasses
-assert F(r, flip()) and F(r, flip(quality=2)) and F(r, flip(quality=2, onlyQuality=True)) and not F(r, flip(quality=3))
+assert F(r, flip()) and F(r, flip(hide=L.eval("{[3]=true}"))) and not F(r, flip(hide=L.eval("{[2]=true}")))
 assert F(r, flip(minPrice=1000, maxPrice=1000)) and not F(r, flip(minPrice=1001)) and not F(r, flip(maxPrice=999))
 assert not F(r, flip(maxLevel=21)) and F(r, flip(minLevel=22, maxLevel=22)) and not F(r, flip(minLevel=23))
-assert F(r, flip(**{"class": 4})) and not F(r, flip(**{"class": 2}))
-g.pick(rarity("Any rarity"), "|cffffffffRare|r or better") if not g.ITEM_QUALITY_COLORS else g.pick(rarity("Any rarity"), (g.ITEM_QUALITY_COLORS[3] and g.ITEM_QUALITY_COLORS[3].hex or "|cffffffff") + "Rare|r or better")
+assert F(r, flip(path=L.eval("{'Armor'}"))) and not F(r, flip(path=L.eval("{'Trade Goods'}")))
+assert cat("Armor") and not cat("Trade Goods"), "only gear can be disenchanted"
+open_filter()
+untick(2)
 assert not g.row(win, "Bracers of Testing") and g.label(win, "1 hidden by filters"), "rarity hides it"
 click(g.button(win, "Clear filters"))
 assert g.row(win, "Bracers of Testing"), "and back"

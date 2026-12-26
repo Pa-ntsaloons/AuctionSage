@@ -65,7 +65,16 @@ function W.NavButton(parent, text, width, onClick)
   b:SetSize(width, 21)
   local normal = b:CreateTexture(nil, "BACKGROUND")
   normal:SetAllPoints()
-  if not W.Atlas(normal, "auctionhouse-nav-button") then normal:SetColorTexture(0.2, 0.16, 0.12, 1) end
+  -- level 1: a category; 2 and 3: what's inside one, like Blizzard's.
+  function b:SetLevel(level)
+    normal:SetAlpha(level == 3 and 0 or 1)
+    if not (level == 2 and W.Atlas(normal, "auctionhouse-nav-button-secondary")) and not W.Atlas(normal, "auctionhouse-nav-button") then
+      normal:SetColorTexture(0.2, 0.16, 0.12, level == 1 and 1 or 0.5)
+    end
+    self.label:ClearAllPoints()
+    self.label:SetPoint("LEFT", 8 + (level - 1) * 9, 0)
+    self.label:SetPoint("RIGHT", -4, 0)
+  end
   b.chosen = b:CreateTexture(nil, "BORDER")
   b.chosen:SetAllPoints()
   if not W.Atlas(b.chosen, "auctionhouse-nav-button-select") then b.chosen:SetColorTexture(0.6, 0.45, 0.1, 0.6) end
@@ -74,8 +83,9 @@ function W.NavButton(parent, text, width, onClick)
   over:SetAllPoints()
   if not W.Atlas(over, "auctionhouse-nav-button-highlight") then over:SetColorTexture(1, 1, 1, 0.1) end
   b.label = W.Label(b, text, "GameFontNormalSmall")
-  b.label:SetPoint("LEFT", 8, 0)
+  b.label:SetWordWrap(false)
   b.text = text
+  b:SetLevel(1)
   b:SetScript("OnClick", onClick)
   function b:SetSelected(on)
     self.chosen:SetShown(on)
@@ -272,6 +282,8 @@ end
 -- draw(row, item) fills row.cells[i] or calls row:Money(i, copper, color,
 -- text) (text: shown when copper is nil), and may set row.itemID for the
 -- tooltip. onClick(item, button). size: the { width, height } it fills.
+-- at: where the column stands from the left, when that isn't its number.
+-- t:SetTableWidth(width) makes it narrower or wider.
 -- sortName: where the player's choice is kept. default: { key, desc } to
 -- start with; without one a third click goes back to the list's own order.
 local BAR = 14
@@ -279,30 +291,34 @@ local BAR = 14
 function W.Table(parent, size, columns, draw, onClick, sortName, default)
   local ROW, HEADER = W.ROW, W.HEADER
   local nRows = math.max(5, math.floor((size.height - HEADER) / ROW))
-  local width = size.width - BAR
   local t = CreateFrame("Frame", nil, parent)
   t:SetSize(size.width, HEADER + nRows * ROW)
   t.items, t.offset, t.rows, t.heads, t.raw = {}, 0, {}, {}, {}
   ns.db.sorts = ns.db.sorts or {}
   local sorts = ns.db.sorts
   t:EnableMouseWheel(true)
-  local fixed = 0
-  for _, c in ipairs(columns) do fixed = fixed + c.width end
-
-  local x = 0
+  local fixed, order = 0, {}
   for i, c in ipairs(columns) do
-    c.x, c.w = x, c.width > 0 and c.width or (width - fixed)
-    x = x + c.w
+    fixed = fixed + c.width
+    order[i] = c
+    c.at = c.at or i
+  end
+  table.sort(order, function(a, b) return a.at < b.at end)
+
+  for i, c in ipairs(columns) do
     local h = create("Button", t, "ColumnDisplayButtonShortTemplate")
-    h:SetPoint("TOPLEFT", c.x, 0)
-    h:SetSize(c.w, HEADER)
     h.label = W.Label(h, c.title, "GameFontHighlightSmall")
     h.label:SetPoint("LEFT", 8, 0)
     h.label:SetPoint("RIGHT", -8, 0)
     h.label:SetJustifyH(c.justify or "LEFT")
     h.arrow = h:CreateTexture(nil, "OVERLAY")
     h.arrow:SetSize(9, 8)
-    if c.justify == "RIGHT" then h.arrow:SetPoint("LEFT", 5, 0) else h.arrow:SetPoint("RIGHT", -5, 0) end
+    if c.justify == "RIGHT" and not c.money then
+      h.arrow:SetPoint("LEFT", 5, 0)
+    else -- right after the words, like Blizzard's
+      h.label:SetJustifyH("LEFT")
+      h.arrow:SetPoint("LEFT", 8 + (h.label:GetStringWidth() or 40) + 4, 0)
+    end
     h.hasArrow = W.Atlas(h.arrow, "auctionhouse-ui-sortarrow")
     h.arrow:Hide()
     h.key = c.key
@@ -355,7 +371,7 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
 
   for i = 1, nRows do
     local r = CreateFrame("Button", nil, t)
-    r:SetSize(width, ROW)
+    r:SetHeight(ROW)
     r:SetPoint("TOPLEFT", 0, -HEADER - (i - 1) * ROW)
     r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     if i % 2 == 1 then
@@ -374,16 +390,11 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
     if not W.Atlas(over, "auctionhouse-ui-row-highlight") then over:SetColorTexture(1, 1, 1, 0.08) end
     r.cells, r.coins, r.amounts = {}, {}, {}
     for n, c in ipairs(columns) do
-      local left = 8
       if c.icon then
         r.icon = r:CreateTexture(nil, "ARTWORK")
         r.icon:SetSize(16, 16)
-        r.icon:SetPoint("LEFT", c.x + 6, 0)
-        left = 27
       end
       local fs = W.Label(r, "", n == 1 and "GameFontHighlight" or nil)
-      fs:SetPoint("LEFT", c.x + left, 0)
-      fs:SetWidth(math.max(1, c.w - left - 8))
       fs:SetJustifyH(c.justify or "LEFT")
       fs:SetWordWrap(false)
       r.cells[n] = fs
@@ -391,7 +402,6 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
         local parts = {}
         for coin = 1, 3 do
           local part = W.Label(r, "")
-          part:SetPoint("RIGHT", r, "LEFT", c.x + c.w - 5 - (3 - coin) * 27, 0)
           part:SetJustifyH("RIGHT")
           part:SetWordWrap(false)
           parts[coin] = part
@@ -424,6 +434,38 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
     r:SetScript("OnLeave", function() GameTooltip:Hide() end)
     t.rows[i] = r
   end
+
+  function t:SetTableWidth(total)
+    local width, x = total - BAR, 0
+    self:SetWidth(total)
+    for _, c in ipairs(order) do
+      c.x, c.w = x, c.width > 0 and c.width or (width - fixed)
+      x = x + c.w
+    end
+    for i, c in ipairs(columns) do
+      self.heads[i]:ClearAllPoints()
+      self.heads[i]:SetPoint("TOPLEFT", c.x, 0)
+      self.heads[i]:SetSize(c.w, HEADER)
+    end
+    for _, r in ipairs(self.rows) do
+      r:SetWidth(width)
+      for n, c in ipairs(columns) do
+        local left = c.icon and 27 or 8
+        if c.icon then
+          r.icon:ClearAllPoints()
+          r.icon:SetPoint("LEFT", c.x + 6, 0)
+        end
+        r.cells[n]:ClearAllPoints()
+        r.cells[n]:SetPoint("LEFT", c.x + left, 0)
+        r.cells[n]:SetWidth(math.max(1, c.w - left - 8))
+        for coin, part in ipairs(r.coins[n] or {}) do
+          part:ClearAllPoints()
+          part:SetPoint("RIGHT", r, "LEFT", c.x + c.w - 5 - (3 - coin) * 27, 0)
+        end
+      end
+    end
+  end
+  t:SetTableWidth(size.width)
 
   -- The scroll bar, only there when there's more than fits.
   local bar = CreateFrame("Slider", nil, t)

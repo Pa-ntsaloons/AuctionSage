@@ -50,7 +50,18 @@ function ns.Layout(p, boxed)
   local listX = NAV_W + GAP
   local listW = width - listX - (boxed and BOX_W + GAP or 0)
   p.list = part(listX, listW, "auctionhouse-background-index")
-  if boxed then p.box = part(listX + listW + GAP, BOX_W, "auctionhouse-background-sell-right") end
+  if boxed then
+    p.box = part(listX + listW + GAP, BOX_W, "auctionhouse-background-sell-right")
+    -- Without the box the list takes its room. p.onResize(width inside the list).
+    function p:SetBoxShown(on)
+      if self.boxShown == on then return end
+      self.boxShown = on
+      self.box:SetShown(on)
+      self.list:SetWidth(on and listW or width - listX)
+      self.list.inner.width = (on and listW or width - listX) - 8
+      if self.onResize then self.onResize(self.list.inner.width) end
+    end
+  end
 
   p.status = W.Label(p, "")
   p.status:SetPoint("LEFT", strip, "LEFT", 10, 0)
