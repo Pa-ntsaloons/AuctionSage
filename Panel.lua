@@ -1,11 +1,11 @@
--- The "Scan prices" button in the auction house's title bar.
+-- The "Scan prices" button and the settings cog in the auction house's title bar.
 -- Profession Sage, Farming Sage and Bobber Buddy share a scanner (LibAHPrices)
 -- with a button in the same place. On Automatic they use Auction Sage's prices
 -- and don't ask for that button.
 local _, ns = ...
 local AS = AuctionSageLib
 
-local button
+local button, cog, ticker
 local note -- the last thing the scan said, for the percentage
 
 local function lastScanText()
@@ -35,7 +35,7 @@ local function moveLibButton()
   local other = lib and lib.button
   if not other or other == button then return end
   other:ClearAllPoints()
-  other:SetPoint("RIGHT", button, "LEFT", -4, 0)
+  other:SetPoint("RIGHT", cog, "LEFT", -4, 0)
 end
 
 -- A small panel off the window's right side: what the scan is doing, and
@@ -82,7 +82,10 @@ local function showProgress()
   local title, detail, share
   if s.step == "waiting" then
     title = "1 of 3: Waiting for the server"
-    detail = ("Asked for every auction %s ago. This can take up to 4 minutes."):format(took(math.floor(GetTime() - s.began)))
+    detail = ("Asked for every auction %s ago. It usually answers within half a minute."):format(took(math.floor(GetTime() - s.began)))
+  elseif s.step == "receiving" then
+    title = "1 of 3: Receiving auctions"
+    detail = ("%s so far. This takes about a minute."):format(commas(s.done))
   elseif s.step == "reading" then
     title, share = "2 of 3: Reading auctions", s.done / s.total
     detail = ("%s of %s"):format(commas(s.done), commas(s.total))
@@ -91,7 +94,7 @@ local function showProgress()
     detail = ("%s of %s items"):format(commas(s.done), commas(s.total))
   else
     title = "Scan ended"
-    detail = s.result .. (s.auctions and ("\n%s auctions, took %s"):format(commas(s.auctions), took(math.floor(s.ended - s.began))) or "")
+    detail = s.result .. (s.auctions and ("\nTook %s"):format(took(math.floor(s.ended - s.began))) or "")
   end
   progress.title:SetText(title)
   progress.detail:SetText(detail)
@@ -118,7 +121,19 @@ local function build()
   button:SetScript("OnClick", ns.StartScan)
   button:SetScript("OnEnter", showTip)
   button:SetScript("OnLeave", GameTooltip_Hide)
-  C_Timer.NewTicker(1, function() if button:IsVisible() then refresh(); showProgress() end end)
+
+  cog = CreateFrame("Button", "AuctionSageSettingsButton", AuctionHouseFrame)
+  cog:SetSize(18, 18)
+  cog:SetPoint("RIGHT", button, "LEFT", -5, 0)
+  cog:SetFrameLevel((AuctionHouseFrame:GetFrameLevel() or 1) + 520)
+  for _, layer in ipairs({ "ARTWORK", "HIGHLIGHT" }) do
+    local t = cog:CreateTexture(nil, layer)
+    t:SetAllPoints()
+    if not ns.W.Atlas(t, "QuestLog-icon-setting") then t:SetTexture("Interface\\Buttons\\UI-OptionsButton") end
+    if layer == "HIGHLIGHT" then t:SetBlendMode("ADD") end
+  end
+  cog:SetScript("OnClick", ns.ToggleSettings)
+  ns.W.Tip(cog, "Auction Sage settings")
 end
 
 ns.On("Open", function()
@@ -129,6 +144,13 @@ ns.On("Open", function()
   moveLibButton()
   C_Timer.After(0.1, moveLibButton) -- the shared scanner makes its button a moment after opening
   refresh()
+  -- Counts down to the next scan.
+  ticker = ticker or C_Timer.NewTicker(1, function() if button:IsVisible() then refresh(); showProgress() end end)
+end)
+
+ns.On("Closed", function()
+  if ticker then ticker:Cancel() end
+  ticker = nil
 end)
 
 ns.On("ScanStatus", function(text)

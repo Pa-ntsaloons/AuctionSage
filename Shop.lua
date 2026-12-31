@@ -1,7 +1,7 @@
 -- The Sage Buy tab, laid out like Blizzard's Buy tab: its categories on the
 -- left, search box, Filter and Search on top. Below the categories: Browse,
--- Lists, Vendor profit and Disenchant. Picking an item opens the buy box,
--- which they all share, on the right.
+-- Lists, Vendor profit and Disenchant. Picking an item opens its page in
+-- place of the list, which they all share; Back returns to the list.
 local _, ns = ...
 local AS = AuctionSageLib
 local W, Q, L, B, D, F = ns.W, ns.Query, ns.Lists, ns.Buy, ns.Disenchant, ns.Flips
@@ -10,7 +10,7 @@ local DEAL_PCT = 80
 
 local panel, modes, searchTab, listTab, flipTabs, buy, confirm, dialog = nil, {}, nil, nil, {}, nil, nil, nil
 local results, shown = {}, {}  -- search results, and those passing the filters
-local sel                      -- what the buy box shows
+local sel                      -- what the item page shows
 local entryState = {}          -- price checks of list entries, by list key
 local pricing                  -- the price check of a whole list in progress
 
@@ -23,7 +23,9 @@ local function gray(text) return "|cff999999" .. text .. "|r" end
 --------------------------------------------------------------------------------
 
 local CLASSES = { 2, 4, 1, 0, 7, 9, 5, 6, 11, 3, 8, 15, 12 }
+ns.CLASSES = CLASSES
 local classInfo = C_Item and C_Item.GetItemClassInfo or GetItemClassInfo
+function ns.ClassName(id) return classInfo and classInfo(id) end
 local subInfo = C_Item and C_Item.GetItemSubClassInfo or GetItemSubClassInfo
 local QUALITY_FILTER = { [0] = "PoorQuality", "CommonQuality", "UncommonQuality", "RareQuality", "EpicQuality", "LegendaryQuality", "ArtifactQuality" }
 local QUALITY_NAME = { [0] = "Poor", "Common", "Uncommon", "Rare", "Epic", "Legendary" }
@@ -114,9 +116,27 @@ local function makeQuery(f)
   }
 end
 
-local function marketOf(itemID)
+-- nil while market values are turned off, unless always.
+local function marketOf(itemID, always)
+  if not (always or ns.ShowsMarket()) then return nil end
   local p = AS.GetPrice(itemID)
   return p and p.market
+end
+
+-- A share of market value in its color: light blue at 1%, green at half,
+-- white at 100%, orange, then red from 150%, blended in between.
+local SHARES = { { 1, 90, 200, 255 }, { 50, 64, 255, 64 }, { 100, 255, 255, 255 }, { 125, 255, 180, 60 }, { 150, 255, 64, 64 } }
+
+function ns.ShareText(percent)
+  local low, high = SHARES[1], SHARES[1]
+  for _, x in ipairs(SHARES) do
+    high = x
+    if percent <= x[1] then break end
+    low = x
+  end
+  local t = high[1] > low[1] and math.max(0, (percent - low[1]) / (high[1] - low[1])) or 0
+  local function mix(i) return math.floor(low[i] + (high[i] - low[i]) * t + 0.5) end
+  return ("|cff%02x%02x%02x%d%%|r"):format(mix(2), mix(3), mix(4), math.floor(percent + 0.5))
 end
 
 local function nameOf(key)
@@ -132,7 +152,7 @@ function ns.Passes(r, f)
   if f.maxItemLevel and ilvl > f.maxItemLevel then return false end
   if f.maxPrice and r.min > f.maxPrice then return false end
   if f.minPrice and r.min < f.minPrice then return false end
-  if f.deals then
+  if f.deals and ns.ShowsMarket() then
     local market = marketOf(r.itemID)
     if not market or r.min > market * (f.dealPct or DEAL_PCT) / 100 then return false end
   end
@@ -150,10 +170,9 @@ function ns.FlipPasses(r, f)
   if f.minPrice and r.min < f.minPrice then return false end
   local category = categoryAt(f.path)
   if category and not inCategory(r.itemID, category) then return false end
-  local facts = ns.ItemFacts(r.itemID)
-  if not facts then return true end
-  local lvl = facts.lvl or 0
-  if f.hide and f.hide[facts.q or 0] then return false end
+  local quality, lvl = ns.ItemFacts(r.itemID)
+  if not quality then return true end
+  if f.hide and f.hide[quality] then return false end
   if f.minLevel and lvl < f.minLevel then return false end
   if f.maxLevel and lvl > f.maxLevel then return false end
   return true
@@ -183,16 +202,27 @@ local function refreshResults(keepOffset)
 end
 
 --------------------------------------------------------------------------------
--- The buy box
+-- The item page
 --------------------------------------------------------------------------------
 
 local function wanted() return W.Number(buy.qty) or 1 end
 
-local drawBuy, loadListings, drawList
+local drawBuy, loadListings, drawList, checkNext
 
--- target: { key, itemID, qty, listKey, entry, listName, below, belowWhat }
+-- Back to the list. False while a purchase is open: that comes first.
+local function closeItem()
+  if B.Pending() then status("Finish or cancel the purchase first."); return false end
+  sel = nil
+  drawBuy()
+  -- Go on checking the prices of what was found, if that's what's showing.
+  C_Timer.After(0, function() if checkNext and flipTabs[ns.db.mode] then checkNext(flipTabs[ns.db.mode]) end end)
+  return true
+end
+
+-- target: { key, itemID, qty, listKey, entry, listName, below, belowWhat, kind, cap }
 -- below: worth this much each some other way (vendor, disenchant); the
--- quantity is then set to what's listed for less.
+-- quantity is then set to what's listed for less, as far as the settings for that
+-- kind of search (vendor, disenchant) go.
 local function choose(target)
   if B.Pending() then return status("Finish or cancel the purchase first.") end
   sel = target
@@ -210,11 +240,20 @@ local function choose(target)
   loadListings()
 end
 
--- Units listed for less than `below` each, not counting yours.
-local function unitsUnder(rows, below)
-  local n = 0
-  for _, r in ipairs(rows) do
-    if r.unit < below then n = n + r.qty - r.own end
+-- What an item may cost at most to make the "Least profit each" of its
+-- search, for Disenchant with the chance asked for.
+local function mostToPay(s) return (s.cap or s.below) - math.max(1, ns.db["flipMin_" .. s.kind] or 1) end
+
+-- Units listed for up to `limit` each, not counting yours. similar: only
+-- those up to this many percent over the cheapest.
+local function unitsUpTo(rows, limit, similar)
+  local n, most = 0, nil
+  for _, r in ipairs(rows) do -- cheapest first
+    local free = r.qty - r.own
+    if free > 0 and r.unit <= limit then
+      most = most or similar and r.unit * (100 + similar) / 100
+      if not most or r.unit <= most then n = n + free end
+    end
   end
   return n
 end
@@ -228,10 +267,61 @@ local function updateFlipRow(s)
   for _, x in ipairs(s.rows) do
     if x.qty > x.own and (not now or x.unit < now) then now = x.unit end
   end
+  F.SetLive(r.itemID, now)
+  r.checked = true
   r.seen = r.seen or r.min
-  r.now, r.gone = now, not now or now >= s.below
+  r.now, r.gone = now, not now or now > mostToPay(s)
   if not r.gone then r.min, r.profit = now, s.below - now end
   for _, t in pairs(flipTabs) do t.table:Draw() end
+end
+
+-- What Find shows comes from the scan, and good deals go fast: look up the
+-- live price of each row, from the top. Waits while an item's page is open.
+local LIVE_ROWS = 50
+
+function checkNext(t)
+  if t.checking or not ns.isOpen or sel or not t.list:IsVisible() then return end
+  local total, done, left, row = 0, 0, 0, nil
+  for i, r in ipairs(t.table.items) do
+    if i > LIVE_ROWS then break end
+    total = total + 1
+    if r.checked then done = done + 1 else row = row or r end
+    if r.checked and not r.gone then left = left + 1 end
+  end
+  if not row then
+    if t.toldChecked == false then
+      t.toldChecked = true
+      status(("Live prices checked: %d of %d still make the profit you asked for."):format(left, total) .. (t.missing or ""))
+    end
+    return
+  end
+  t.toldChecked = false
+  status(gray(("Checking live prices: %d of %d"):format(done + 1, total)))
+  local key = Q.KeyFor(row.itemID)
+  local info = Q.KeyInfo(key)
+  if not info then row.checked = true; return checkNext(t) end
+  local mine = {}
+  t.checking = mine
+  Q.Listings(key, info.isCommodity, 1, function(rows, err)
+    if t.checking ~= mine then return end
+    t.checking = nil
+    if err == Q.CANCELLED then return end -- something you clicked goes first
+    row.checked = true
+    if rows then updateFlipRow({ row = row, rows = rows, below = row.worth, cap = row.cap, kind = t.kind }) end
+    checkNext(t)
+  end)
+end
+
+-- Every listing of an item: those with a buyout, then those that only take bids.
+local function allRows(rows)
+  local out = {}
+  for _, r in ipairs(rows or {}) do out[#out + 1] = r end
+  for _, r in ipairs(rows and rows.bidOnly or {}) do out[#out + 1] = r end
+  return out
+end
+
+local function bidText(p)
+  return ("You bid %s on %s. If someone bids more, your money comes back by mail."):format(ns.Money(p.total), ns.ItemInfo(p.itemID) or "it")
 end
 
 function loadListings()
@@ -244,83 +334,190 @@ function loadListings()
   s.waitInfo, s.loading = false, true
   drawBuy()
   -- Checking a profit reads every listing under the value; buying reads enough.
-  local need = s.below and math.huge or wanted()
+  -- Of gear, all: the ones that only take bids can be anywhere.
+  local need = (s.below or not info.isCommodity) and math.huge or wanted()
   Q.Listings(s.key, info.isCommodity, need, function(rows, err, full)
     if sel ~= s then return end
     s.loading, s.rows, s.err, s.full = false, rows, err ~= Q.CANCELLED and err or nil, full
     if rows then updateFlipRow(s) end
     if rows and s.autoQty then
       s.autoQty = false
-      buy.qty:SetText(tostring(math.max(1, unitsUnder(rows, s.below))))
+      buy.qty:SetText(tostring(math.max(1, unitsUpTo(rows, mostToPay(s), ns.SimilarPercent(s.kind)))))
     end
-    if s.verify then -- an item buyout we couldn't confirm: gone means bought
+    if s.verify then -- an item buyout we couldn't confirm: one fewer means bought
       local p, gone = s.verify, true
       s.verify = nil
-      for _, r in ipairs(rows or {}) do if r.auctionID == p.auctionID then gone = false end end
-      if rows and gone then ns.Fire("Bought", p) elseif rows then status("That auction is still there, so it wasn't bought.") end
+      for _, r in ipairs(rows or {}) do if r.auctionID == p.auctionID and r.qty >= p.listed then gone = false end end
+      if rows and gone then ns.Fire("Bought", p) elseif rows then status("It's still listed, so it wasn't bought.") end
     end
+    if s.verifyBid and rows then -- a bid we couldn't confirm: is it ours now?
+      local p, text = s.verifyBid, "That auction is gone."
+      for _, r in ipairs(allRows(rows)) do
+        if r.auctionID == p.auctionID then text = r.mine and bidText(p) or "Your bid didn't go through." end
+      end
+      status(text)
+    end
+    s.verifyBid = nil
     drawBuy()
   end)
+end
+
+-- The listings to buy from: from the one clicked on up, or all of them.
+local function rowsFrom(s)
+  for i, r in ipairs(s.from and s.rows or {}) do
+    if r.auctionID == s.from then return { unpack(s.rows, i) }, i > 1 end
+  end
+  return s.rows, false
+end
+
+-- The listing that only takes bids, if you clicked one or there's nothing else.
+local function bidOnlyFrom(s)
+  local list = s.rows and s.rows.bidOnly or {}
+  for _, r in ipairs(list) do if r.auctionID == s.from then return r end end
+  if s.rows and Q.Available(s.rows) == 0 then
+    for _, r in ipairs(list) do if r.own == 0 then return r end end
+  end
+end
+
+-- Who sells the listings you'd buy, or nil if the game doesn't say.
+local MAX_NAMES = 5
+function ns.SellerNames(picks)
+  local names, seen, more = {}, {}, false
+  for _, r in ipairs(picks) do
+    local owners = r.owners or {}
+    if (r.nOwners or 0) > #owners then more = true end
+    for _, name in ipairs(owners) do
+      if name ~= "" and name ~= "player" and not seen[name] then -- "player" is you
+        seen[name] = true
+        if #names < MAX_NAMES then names[#names + 1] = name else more = true end
+      end
+    end
+  end
+  if #names == 0 then return nil end
+  return table.concat(names, ", ") .. (more and " and others" or ""), #names
+end
+
+-- A click on a listing. Things that stack can't be chosen: the game always
+-- sells the cheapest first.
+local function pickListing(r)
+  local s = sel
+  if not (s and s.info and s.rows) then return end
+  if B.Pending() then return status("Finish or cancel the purchase first.") end
+  if s.info.isCommodity then return status("The game always sells you the cheapest of these first. Change the quantity to buy more.") end
+  if r.own > 0 then return status("That's your own auction.") end
+  s.from = r.auctionID
+  status("")
+  drawBuy()
+end
+
+-- The bid row, for the auction that's marked (the first of them), and what to
+-- know about it. The box starts at the least you can bid.
+local function drawBid(s, r, note)
+  local shows = s.info ~= nil and not s.info.isCommodity
+  buy.bidLabel:SetShown(shows)
+  buy.bid:SetShown(shows)
+  buy.bidButton:SetShown(shows)
+  buy.notes:SetPoint("TOPLEFT", buy.notesX, shows and -254 or -224)
+  buy.bidButton:Disable()
+  s.bidOn = nil
+  local id = r and r.minBid and r.auctionID .. ":" .. r.minBid or ""
+  if buy.bidFor ~= id then
+    buy.bidFor = id
+    buy.bid:SetCopper(r and r.minBid)
+  end
+  if not (shows and r) then return end
+  if not r.unit then
+    local who = ns.SellerNames({ r })
+    if who then note("Seller: " .. who) end
+    note("No buyout price: you can only bid on this one.")
+  end
+  if not r.minBid then return note(gray("The seller doesn't take bids on this one.")) end
+  local left = ns.TimeLeft(r.seconds, r.band)
+  left = left ~= "" and gray(", time left " .. left) or ""
+  if r.mine then return note("|cff40ff40You have the highest bid|r" .. (r.bid and ": " .. ns.Money(r.bid) or "") .. left) end
+  note((r.bid and r.bid > 0 and gray("Highest bid ") .. ns.Money(r.bid) or gray("No bids yet")) .. left)
+  local amount = buy.bid:GetCopper()
+  if not amount or amount < r.minBid then return note("|cffff8040Bid at least |r" .. ns.Money(r.minBid)) end
+  if r.unit and amount >= r.unit then return note("|cffff8040That's the buyout price or more. Click Buy instead.|r") end
+  s.bidOn = r
+  buy.bidButton:SetEnabled(ns.isOpen and not ns.db.buyBlocked and not B.Pending())
 end
 
 function drawBuy()
   if not buy then return end
   local s = sel
-  panel:SetBoxShown(s ~= nil)
-  buy.buy:Disable()
-  buy.find:SetEnabled(s ~= nil and ns.isOpen)
-  buy.add:SetEnabled(s ~= nil)
-  for _, l in ipairs(buy.lines) do l:SetText("") end
-  if not s then
-    buy.icon:SetTexture(nil)
-    buy.name:SetText(gray("Pick an item from a search or a list"))
-    buy.from:SetText("")
-    return
-  end
+  panel:ShowItem(s ~= nil)
+  if not s then return end
   local info = s.info
   local name, quality, icon = info and info.itemName, info and info.quality, info and info.iconFileID
   buy.icon:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
   buy.name:SetText(name or ("Item " .. s.itemID))
   buy.name:SetTextColor(ns.QualityColor(quality))
-  buy.from:SetText(s.listName and gray("From list: " .. s.listName) or s.belowWhat and gray(s.belowWhat) or "")
-  local market = marketOf(s.itemID)
-  buy.lines[4]:SetText(gray(("Market value %s each\n%d in your bags"):format(market and ns.Money(market) or "unknown", ns.BagCount(s.itemID))))
-  if s.waitInfo then return buy.lines[1]:SetText(gray("Loading item...")) end
-  if s.loading then return buy.lines[1]:SetText(gray("Getting prices...")) end
-  if s.err then return buy.lines[1]:SetText(s.err) end
-  if not s.rows then return end
+  buy.from:SetText(s.listName and gray("From list: " .. s.listName) or "")
+  buy.find:SetEnabled(ns.isOpen)
+  buy.refresh:SetEnabled(ns.isOpen and not s.loading)
+  buy.buy:Disable()
+  buy.buy:SetText(ns.db.buyBlocked and "Can't buy here" or "Buy")
+  buy.unit:SetText(gray("-"))
+  buy.total:SetText(gray("-"))
 
   local qty = wanted()
-  local commodity = info.isCommodity
-  local total, got, top, picks = Q.Cost(s.rows, qty, commodity)
-  local avail = Q.Available(s.rows)
-  s.total, s.got, s.picks = total, got, picks
-  if got == 0 then
-    return buy.lines[1]:SetText(avail == 0 and "None for sale (except yours)" or "None for sale")
-  end
-  if commodity then
-    local short = got < qty and ((s.full and "\n|cffff8040Only %d for sale|r" or "\n|cffff8040%d+ for sale|r"):format(got)) or ""
-    buy.lines[1]:SetText(("%d for %s"):format(got, ns.Money(total)) .. short)
+  local total, got, top, picks = 0, 0, 0, {}
+  local rows, chosen = rowsFrom(s)
+  local only = bidOnlyFrom(s)
+  if rows and not only then total, got, top, picks = Q.Cost(rows, qty) end
+  local avail = Q.Available(allRows(s.rows))
+  s.total, s.got, s.picks, s.picked = total, got, picks, {}
+  for _, r in ipairs(picks) do s.picked[r] = true end
+  if only then s.picked[only] = true end
+  buy.table:SetItems(allRows(s.rows), true)
+  buy.available:SetText(s.rows and ("%d%s Available"):format(avail, s.full and "" or "+") or "")
+
+  local notes = {}
+  local function note(text) notes[#notes + 1] = text end
+  if s.waitInfo then note(gray("Loading item..."))
+  elseif s.loading then note(gray("Getting prices..."))
+  elseif s.err then note(s.err)
+  elseif s.rows and got == 0 and not only then note(#s.rows > 0 and "None for sale (except yours)" or "None for sale") end
+
+  local market = marketOf(s.itemID)
+  if got > 0 then
     local each = math.ceil(total / got)
-    local pct = market and ("\n%d%% of market value"):format(each / market * 100 + 0.5) or ""
-    buy.lines[2]:SetText(("%s each on average, up to %s"):format(ns.Money(each), ns.Money(top)) .. pct)
-    buy.buy:SetText(("Buy %d"):format(got))
-  else
-    local first = picks[1]
-    buy.lines[1]:SetText(("Cheapest: %d for %s"):format(first.qty, ns.Money(first.price)))
-    buy.lines[2]:SetText(#picks > 1 and ("%d auctions for %d: %s in all, one click each"):format(#picks, got, ns.Money(total))
-      or (avail > first.qty and ("%d for sale"):format(avail) or ""))
-    buy.buy:SetText(first.qty > 1 and ("Buy %d"):format(first.qty) or "Buy")
+    buy.unit:SetText(ns.Money(each) .. (market and market > 0 and "   " .. ns.ShareText(each / market * 100) .. gray(" of market") or ""))
+    buy.total:SetText(ns.Money(total))
+    local who, several = ns.SellerNames(picks)
+    if who then note((several > 1 and "Sellers: " or "Seller: ") .. who) end
+    if top > each then note(gray("Unit price is the average. The dearest costs ") .. ns.Money(top) .. gray(".")) end
+    if got < qty then
+      note((chosen and "|cffff8040Only %d for sale from this price up. The total is for those.|r"
+        or s.full and "|cffff8040Only %d for sale. The total is for those.|r" or "|cffff8040The total is for %d. Reading more prices...|r"):format(got))
+    end
+    if not ns.db.buyBlocked then
+      if not info.isCommodity and got > 1 then
+        buy.buy:SetText(("Buy 1 of %d"):format(got))
+        note("These are bought one at a time: click Buy once for each.")
+      elseif got < qty then
+        buy.buy:SetText(("Buy %d"):format(got))
+      end
+      buy.buy:SetEnabled(ns.isOpen and not B.Pending())
+    end
+    if s.row and s.row.gone and s.below then
+      note((s.row.now and s.row.now < s.below and "|cffff8040Nothing left that makes the profit you asked for.|r" or "|cffff8040No profit left.|r")
+        .. (" The cheapest was %s in your scan."):format(ns.Money(s.row.seen)))
+    elseif s.below then
+      local profit = got * s.below - total
+      note(("%s: %s%s%s|r"):format(s.belowWhat or "Profit", profit > 0 and "|cff40ff40" or "|cffff4040", profit < 0 and "-" or "", ns.Money(math.abs(profit))))
+      if s.kind == "disenchant" then
+        local chance = D.Chance(s.itemID, top)
+        note(("Chance of a profit on each: %s%d%%|r"):format(chance >= 100 and "|cff40ff40" or "|cffff8040", chance) .. (chance < 100 and " or better" or ""))
+      end
+      if top >= s.below and got > 1 then note("|cffff4040The dearest of these make no profit. Lower the quantity.|r") end
+    end
   end
-  if s.below and s.row and s.row.gone then
-    buy.lines[3]:SetText(("|cffff8040No profit left.|r The cheapest was %s in your scan."):format(ns.Money(s.row.seen)))
-  elseif s.below then
-    local profit = got * s.below - total
-    local color = profit > 0 and "|cff40ff40" or "|cffff4040"
-    buy.lines[3]:SetText(("%s: %s%s%s|r"):format(s.belowWhat or "Profit", color, profit < 0 and "-" or "", ns.Money(math.abs(profit))))
-  end
-  buy.buy:SetEnabled(ns.isOpen and not B.Pending() and not ns.db.buyBlocked)
-  if ns.db.buyBlocked then buy.buy:SetText("Can't buy here") end
+  drawBid(s, only or picks[1], note)
+  if market then note(gray(("Market value %s each"):format(ns.Money(market)))) end
+  note(gray(("%d in your bags"):format(ns.BagCount(s.itemID))))
+  buy.notes:SetText(table.concat(notes, "\n"))
 end
 
 local function buyClicked()
@@ -331,6 +528,13 @@ local function buyClicked()
   else
     B.Item(s.itemID, s.picks[1])
   end
+  drawBuy()
+end
+
+local function bidClicked()
+  local s, amount = sel, buy.bid:GetCopper()
+  if not (s and s.bidOn and amount) then return end
+  B.Bid(s.itemID, s.bidOn, amount)
   drawBuy()
 end
 
@@ -402,7 +606,7 @@ local function priceEntry(list, entry, key, done)
     Q.Listings(key, info.isCommodity, left or 1, function(rows, err)
       if err == Q.CANCELLED then st.note = nil; drawList(); return done(false) end
       if not rows then st.note = "error"; drawList(); return done(true) end
-      local total, got = Q.Cost(rows, left or 1, info.isCommodity)
+      local total, got = Q.Cost(rows, left or 1)
       st.note = got == 0 and "none for sale" or nil
       st.total, st.got = got > 0 and total or nil, got
       st.each = got > 0 and math.ceil(total / got) or nil
@@ -450,7 +654,7 @@ end
 
 local function priceAll()
   local list = currentList()
-  if not list or #list.entries == 0 then return end
+  if not list or #list.entries == 0 or not closeItem() then return end
   if not ns.isOpen then return status("Open the auction house first.") end
   local run, i = {}, 0
   pricing = run
@@ -473,7 +677,7 @@ end
 local function selectEntry(list, entry)
   local st = stateOf(list.key, entry)
   local function go()
-    if not st.key then return status(L.Name(entry) .. ": " .. (st.note or "not found")) end
+    if not st.key then closeItem(); return status(L.Name(entry) .. ": " .. (st.note or "not found")) end
     choose({ key = st.key, itemID = st.itemID, qty = L.Left(list.key, entry) or 1,
       listKey = list.key, entry = entry, listName = list.name })
   end
@@ -493,6 +697,7 @@ local function nextOnList(list, after)
     local e = order[(at + n - 1) % #order + 1]
     if e ~= after and (L.Left(list.key, e) or 0) > 0 then return selectEntry(list, e) end
   end
+  closeItem()
   status("Everything on " .. list.name .. " is bought.")
 end
 
@@ -582,27 +787,33 @@ end
 ns.On("BuyConfirm", function(p)
   if not confirm then buildConfirm() end
   local name = ns.ItemInfo(p.itemID) or ("item " .. p.itemID)
-  confirm.title:SetText(("Buy %d × %s?"):format(p.qty, name))
+  local bid = p.kind == "bid"
+  confirm.title:SetText(bid and ("Bid on %s?"):format(name) or ("Buy %d × %s?"):format(p.qty, name))
+  confirm.ok:SetText(bid and "Bid" or "Buy")
   confirm.total:SetText(ns.Money(p.total))
   local each = p.qty > 0 and math.ceil(p.total / p.qty) or p.total
   confirm.each:SetText(p.qty > 1 and (ns.Money(each) .. " each") or "")
   local warn = {}
+  if bid then
+    warn[1] = gray("You pay now. If someone bids more, your money comes back by mail.")
+    if p.buyout then warn[2] = gray("Buying it outright costs ") .. ns.Money(p.buyout) .. gray(".") end
+  end
   if p.expected and p.total > p.expected then
     warn[#warn + 1] = ("|cffff4040%s more than when you searched.|r"):format(ns.Money(p.total - p.expected))
   end
-  local market = marketOf(p.itemID)
+  local market = marketOf(p.itemID, true)
   if market and each > market * 1.5 then
-    warn[#warn + 1] = ("|cffff8040That's %d%% of market value (%s).|r"):format(each / market * 100 + 0.5, ns.Money(market))
+    warn[#warn + 1] = ("|cffff8040That's %d%% of %s (%s).|r"):format(each / market * 100 + 0.5, ns.ShowsMarket() and "market value" or "the usual price when scanned", ns.Money(market))
   end
   if sel and sel.rows and p.kind == "commodity" and sel.itemID == p.itemID then
-    local _, _, top = Q.Cost(sel.rows, p.qty, true)
+    local _, _, top = Q.Cost(sel.rows, p.qty)
     local low = sel.rows[1] and sel.rows[1].unit
     if low and top >= low * 1.5 then
       warn[#warn + 1] = ("|cffff8040Prices range from %s to %s each.|r"):format(ns.Money(low), ns.Money(top))
     end
   end
   if sel and sel.below and sel.itemID == p.itemID and each >= sel.below then
-    warn[#warn + 1] = ("|cffff4040No profit: %s is worth %s each.|r"):format(sel.belowWhat or "it", ns.Money(sel.below))
+    warn[#warn + 1] = ("|cffff4040No profit: one gets you %s.|r"):format(ns.Money(sel.below))
   end
   confirm.warn:SetText(table.concat(warn, "\n"))
   local afford = p.total <= GetMoney()
@@ -615,6 +826,15 @@ end)
 
 ns.On("BuyDone", function(p, ok, msg)
   if confirm and confirm:IsShown() then confirm:Hide() end
+  if p.kind == "bid" and ok ~= false then
+    if ok then status(bidText(p)) end
+    if sel and sel.itemID == p.itemID then
+      sel.verifyBid = not ok and p or nil
+      return loadListings()
+    end
+    if not ok then status("Couldn't tell if that went through. Check Blizzard's Auctions tab, under Bids.") end
+    return
+  end
   if ok == true then
     return ns.Fire("Bought", p)
   elseif ok == nil and p.kind == "item" and sel and sel.itemID == p.itemID then
@@ -641,6 +861,8 @@ ns.On("Bought", function(p)
     local list = L.Get(s.listKey)
     if list and L.Left(s.listKey, s.entry) == 0 then return nextOnList(list, s.entry) end
     if list then buy.qty:SetText(tostring(L.Left(s.listKey, s.entry) or 1)) end
+  elseif s and s.itemID == p.itemID and p.kind == "item" then
+    buy.qty:SetText(tostring(math.max(1, wanted() - 1))) -- the ones still to buy
   end
   if s and s.below then s.autoQty = true end -- the next ones still under value
   if sel then loadListings() end
@@ -734,7 +956,7 @@ local function filterMenu(t, f, o)
   local function count()
     local n = 0
     for _, on in ipairs({ f.minLevel or f.maxLevel or false, f.minItemLevel or f.maxItemLevel or false, f.minPrice or f.maxPrice or false,
-      f.exact or false, f.usable or false, f.deals or false, f.hide and next(f.hide) ~= nil or false }) do
+      f.exact or false, f.usable or false, o.search and f.deals and ns.ShowsMarket() or false, f.hide and next(f.hide) ~= nil or false }) do
       if on then n = n + 1 end
     end
     button:SetText(n > 0 and ("Filter (%d)"):format(n) or "Filter")
@@ -791,7 +1013,7 @@ local function filterMenu(t, f, o)
     check("Exact Name Only", "exact", changed)
     check("Usable Only", "usable", later)
     local deals = check("Deals, under", "deals", changed)
-    W.Tip(deals, "Only show items whose lowest price is under this share of the market value from your scans or shared prices.")
+    W.Tip(deals, "Only show items whose lowest price is under this share of the market value from your scans or shared prices. Needs market values turned on in the settings.")
     local pct = W.Edit(m, 24, o.onEnter)
     pct:SetPoint("LEFT", deals.label, "RIGHT", 8, 0)
     pct:SetNumeric(true)
@@ -801,7 +1023,13 @@ local function filterMenu(t, f, o)
       changed()
     end)
     W.Label(m, "%"):SetPoint("LEFT", pct, "RIGHT", 2, 0)
-    shows[#shows + 1] = function() pct:SetText(tostring(f.dealPct or DEAL_PCT)) end
+    shows[#shows + 1] = function()
+      pct:SetText(tostring(f.dealPct or DEAL_PCT))
+      local on = ns.ShowsMarket() -- it goes by market value
+      deals:SetEnabled(on)
+      pct:SetEnabled(on)
+      deals.label:SetTextColor(on and 1 or 0.5, on and 1 or 0.5, on and 1 or 0.5)
+    end
     y = y - 5
   end
   head("Rarity")
@@ -852,6 +1080,7 @@ local function refilter()
 end
 
 local function runSearch()
+  if not closeItem() then return end
   ns.db.search.text = W.Text(searchTab.name)
   searchTab.filterMenu:Hide()
   if not ns.isOpen then return status("Open the auction house first.") end
@@ -898,7 +1127,7 @@ local function buildSearch(t)
       { title = "Name", at = 2, width = 0, icon = true, key = "name", value = function(r) return nameOf(r.key) end },
       { title = "Available", at = 5, width = 74, justify = "RIGHT", key = "qty", desc = true, value = function(r) return r.qty end },
       { title = "Price", at = 1, width = 104, justify = "RIGHT", money = true, key = "price", value = function(r) return r.min end },
-      { title = "Market", at = 4, width = 62, justify = "RIGHT", key = "pct", value = function(r)
+      { title = "Market", at = 4, width = 62, hidden = function() return not ns.ShowsMarket() end, justify = "RIGHT", key = "pct", value = function(r)
         local market = marketOf(r.itemID)
         return market and market > 0 and r.min / market or nil
       end },
@@ -915,9 +1144,7 @@ local function buildSearch(t)
       row:Money(3, r.min)
       local market = marketOf(r.itemID)
       if market then
-        local p = r.min / market * 100
-        local color = p <= DEAL_PCT and "|cff40ff40" or p >= 150 and "|cffff6040" or "|cffffffff"
-        row.cells[4]:SetText(color .. ("%d%%"):format(p + 0.5) .. "|r")
+        row.cells[4]:SetText(ns.ShareText(r.min / market * 100))
       else
         row.cells[4]:SetText(gray("-"))
       end
@@ -933,7 +1160,6 @@ local function buildSearch(t)
   t.bagTable:Hide()
   t.table = t.plainTable
 
-  t.tables = { t.plainTable, t.bagTable }
   t.name:SetText(f.text or "")
   emptyText()
 end
@@ -954,6 +1180,7 @@ local function buildLists(t)
     end
     return out
   end, function(key)
+    if not closeItem() then return end
     ns.db.list = key
     pricing = nil
     drawList()
@@ -964,6 +1191,7 @@ local function buildLists(t)
     ask("Name the new list", "", true, function(name)
       local list, err = L.Create(name)
       if not list then return status(err) end
+      if not closeItem() then return end
       ns.db.list = "cw:" .. list.name
       drawList()
     end)
@@ -971,7 +1199,7 @@ local function buildLists(t)
   t.new:SetPoint("LEFT", t.picker, "RIGHT", 4, 0)
   t.delete = W.Button(t.top, "Delete", 58, function(self)
     local list = currentList()
-    if not (list and list.mine) then return end
+    if not (list and list.mine) or not closeItem() then return end
     if deleteArmed ~= list.key then
       deleteArmed = list.key
       self:SetText("Sure?")
@@ -990,6 +1218,7 @@ local function buildLists(t)
     ask("Paste lists exported from Auctionator or Auction Sage", "", false, function(text)
       local done = L.Import(text)
       if #done == 0 then return status("Nothing to import. Lists look like Name^item^item.") end
+      if not closeItem() then return end
       ns.db.list = "cw:" .. done[1]
       status("Imported " .. table.concat(done, ", ") .. ".")
       drawList()
@@ -1063,7 +1292,6 @@ local function buildLists(t)
     end
     selectEntry(list, e)
   end, "lists")
-  t.tables = { t.table }
   t.table:SetPoint("TOPLEFT", 0, 0)
 
   t.total = W.Label(t.list, "")
@@ -1091,15 +1319,16 @@ local FLIPS = {
     worthTitle = "Vendor pays", profit = "Profit if sold to a vendor",
   },
   disenchant = {
-    intro = "Finds gear whose disenchanting materials are worth more than its price in your last scan. Click Find to start.",
+    intro = "Finds gear whose disenchanting materials sell for more than its price in your last scan, after Blizzard's 5%. At 100% chance even the worst they can give makes a profit. Lower it to see more, with some risk. Click Find to start.",
     rarity = { 2, 4 },
-    worthTitle = "Disenchant", profit = "Profit if disenchanted",
+    worthTitle = "Disenchant", profit = "Average profit if disenchanted",
   },
 }
 
 local function buildFlip(kind, t)
   local cfg = FLIPS[kind]
   flipTabs[kind] = t
+  t.kind = kind
   t.empty = emptyLabel(t)
   t.empty:SetText(cfg.intro)
 
@@ -1110,33 +1339,51 @@ local function buildFlip(kind, t)
     local pass = {}
     for _, r in ipairs(t.items) do if ns.FlipPasses(r, f) then pass[#pass + 1] = r end end
     t.table:SetItems(pass)
-    t.empty:SetText(#pass > 0 and "" or "No items found.")
+    t.empty:SetText(#pass > 0 and "" or kind == "disenchant" and ns.DisenchantChance() > 50
+      and ("Nothing has a %d%% chance of that profit now. Lower Chance to see more, with some risk."):format(ns.DisenchantChance()) or "No items found.")
     local key = AS.HomeKey()
     local scan = key and ns.db.scans[key]
     local hidden = #t.items - #pass
-    t.progress:SetText(("%d found"):format(#pass) .. gray((hidden > 0 and (" (%d hidden by filters)"):format(hidden) or "")
+    t.progress:SetText(("%d found"):format(#pass) .. gray((hidden > 0 and (" (%d hidden)"):format(hidden) or "")
       .. (scan and (", scan " .. AS.Ago(scan.t)) or "")))
+    checkNext(t)
   end
   t.f, t.refilter = f, refilter
   t.filter = filterMenu(t, f, { from = cfg.rarity[1], to = cfg.rarity[2], onEnter = function() t.find:Click() end, onChange = refilter })
 
-  local ml = W.Label(t.top, "Least profit each")
+  local ml = W.Label(t.top, "Least profit")
   ml:SetPoint("LEFT", 2, 0)
   t.minProfit = W.MoneyEdit(t.top, function() t.find:Click() end)
   t.minProfit:SetPoint("LEFT", ml, "RIGHT", 6, 0)
   local least = ns.db["flipMin_" .. kind]
   if type(least) == "string" then least = ns.ParseMoney(least) end -- as saved before 0.6
   t.minProfit:SetCopper(least or 100)
-  t.minProfit:Tip("Leave out smaller profits.")
+  t.minProfit:Tip("Leave out smaller profits. For one item.")
   t.progress = W.Label(t.top, "")
-  t.progress:SetPoint("LEFT", t.minProfit, "RIGHT", 14, 0)
+  t.progress:SetPoint("LEFT", t.minProfit, "RIGHT", kind == "disenchant" and 118 or 14, 0)
+  if kind == "disenchant" then
+    local l = W.Label(t.top, "Chance")
+    l:SetPoint("LEFT", t.minProfit, "RIGHT", 6, 0)
+    t.chance = W.Edit(t.top, 28, function() t.find:Click() end)
+    t.chance:SetPoint("LEFT", l, "RIGHT", 9, 0)
+    t.chance:SetNumeric(true)
+    t.chance:SetMaxLetters(3)
+    t.chance:SetText(tostring(ns.DisenchantChance()))
+    W.Tip(t.chance, "The least chance of a profit, in percent. What an item turns into is luck: at 100 even the worst result makes a profit, at current material prices.")
+    W.Label(t.top, "%"):SetPoint("LEFT", t.chance, "RIGHT", 3, 0)
+  end
   t.progress:SetPoint("RIGHT", t.filter, "LEFT", -8, 0)
   t.progress:SetWordWrap(false)
 
   t.find = W.Button(t.top, "Find", 128, function()
+    if not closeItem() then return end
     local minProfit = t.minProfit:GetCopper() or 0
     ns.db["flipMin_" .. kind] = minProfit
-    if not F.HasPrices() then return status("No prices yet: click Scan prices at the top first.") end
+    if t.chance then
+      ns.db.disenchantChance = W.Number(t.chance) or 100
+      t.chance:SetText(tostring(ns.DisenchantChance()))
+    end
+    if not AS.HasPrices() then return status("No prices yet: click Scan prices at the top first.") end
     status("")
     t.items = nil
     t.table:SetItems({})
@@ -1146,19 +1393,25 @@ local function buildFlip(kind, t)
       t.progress:SetText(gray((loading and "Loading item details %d of %d" or "Checking %d of %d items"):format(done, total)))
     end, function(found, loading)
       t.items = found
+      t.missing = loading > 0 and (" %d items didn't load; Find again to include them."):format(loading) or nil
+      status(t.missing)
       refilter()
-      if loading > 0 then status(("%d items didn't load; Find again to include them."):format(loading)) end
     end)
   end)
   t.find:SetPoint("RIGHT", 0, 0)
   t.filter:SetPoint("RIGHT", t.find, "LEFT", -8, 0)
 
-  t.table = W.Table(t.list, t.list.size, {
+  local columns = {
     { title = "Name", at = 2, width = 0, icon = true, key = "name", value = function(r) return (ns.ItemInfo(r.itemID)) end },
     { title = "Price", at = 1, width = 94, justify = "RIGHT", money = true, key = "min", value = function(r) return r.min end },
     { title = cfg.worthTitle, width = 94, justify = "RIGHT", money = true, key = "worth", desc = true, value = function(r) return r.worth end },
-    { title = "Profit", width = 94, justify = "RIGHT", money = true, key = "profit", desc = true, value = function(r) return r.profit end },
-  }, function(row, r)
+    { title = "Profit", at = 5, width = 94, justify = "RIGHT", money = true, key = "profit", desc = true, value = function(r) return r.profit end },
+  }
+  if kind == "disenchant" then
+    columns[4].title = "Avg profit"
+    columns[5] = { title = "Chance", at = 4, width = 62, justify = "RIGHT", key = "chance", desc = true, value = function(r) return D.Chance(r.itemID, r.min) end }
+  end
+  t.table = W.Table(t.list, t.list.size, columns, function(row, r)
     local name, quality = ns.ItemInfo(r.itemID)
     row.icon:SetTexture(ns.Icon(r.itemID))
     row.cells[1]:SetText(name or gray("loading..."))
@@ -1167,50 +1420,80 @@ local function buildFlip(kind, t)
       row:Money(2, r.now, "|cff999999", gray("none left"))
       row:Money(4, nil, nil, gray("gone"))
     else
-      row:Money(2, r.min)
+      row:Money(2, r.min, not r.checked and "|cff999999" or nil) -- gray: as scanned
       row:Money(4, r.profit, "|cff40ff40")
     end
     row:Money(3, r.worth)
+    if kind == "disenchant" then
+      local chance = D.Chance(r.itemID, r.min)
+      row.cells[5]:SetText(r.gone and "" or (chance >= 100 and "|cff40ff40" or "|cffff8040") .. chance .. "%|r")
+    end
   end, function(r)
-    choose({ key = Q.KeyFor(r.itemID), itemID = r.itemID, qty = 1, row = r, below = r.worth, belowWhat = cfg.profit })
+    choose({ key = Q.KeyFor(r.itemID), itemID = r.itemID, qty = 1, row = r, below = r.worth, cap = r.cap, belowWhat = cfg.profit, kind = kind })
   end, kind, { key = "profit", desc = true })
-  t.tables = { t.table }
   t.table:SetPoint("TOPLEFT", 0, 0)
   if kind == "disenchant" then t.table.extraTooltip = function(tip, r) D.Explain(tip, r.itemID) end end
 end
 
 --------------------------------------------------------------------------------
--- The buy box
+-- The item page
 --------------------------------------------------------------------------------
 
-local function buildBuy(b, width)
-  buy = b
-  b.icon = b:CreateTexture(nil, "ARTWORK")
-  b.icon:SetSize(32, 32)
-  b.icon:SetPoint("TOPLEFT", 4, -8)
-  b.name = W.Label(b, "", "GameFontNormal")
-  b.name:SetPoint("TOPLEFT", 42, -8)
-  b.name:SetWidth(width - 66)
-  local close = CreateFrame("Button", nil, b, "UIPanelCloseButton")
-  close:SetSize(22, 22)
-  close:SetPoint("TOPRIGHT", 3, 3)
-  close:SetScript("OnClick", function()
-    if B.Pending() then return status("Finish or cancel the purchase first.") end
-    sel = nil
-    for _, m in pairs(modes) do
-      for _, x in ipairs(m.tables) do x.selected = nil; x:Draw() end
-    end
-    drawBuy()
-  end)
-  W.Tip(close, "Close this and show the whole list.")
-  b.from = W.Label(b, "")
-  b.from:SetPoint("TOPLEFT", 4, -46)
-  b.from:SetWidth(width - 8)
+local LABEL_W = 112 -- the words before the amounts, like Blizzard's
 
-  local ql = W.Label(b, "How many")
-  ql:SetPoint("TOPLEFT", 4, -72)
-  b.qty = W.Edit(b, 56, function() loadListings() end)
-  b.qty:SetPoint("LEFT", ql, "RIGHT", 10, 0)
+local function buildBuy(page)
+  local b = CreateFrame("Frame", nil, page.main)
+  b:SetPoint("TOPLEFT", 4, -4)
+  b:SetPoint("BOTTOMRIGHT", -4, 4)
+  local width = page.main.inner.width
+  buy = b
+
+  b.back = W.Button(page.bar, "Back", 110, closeItem)
+  b.back:SetPoint("LEFT", 8, 0)
+  b.refresh = W.Refresh(page.bar, function() loadListings() end)
+  b.refresh:SetPoint("RIGHT", -4, 0)
+  W.Tip(b.refresh, "Get the prices again.")
+  b.available = W.Label(page.bar, "", "GameFontNormalSmall")
+  b.available:SetPoint("RIGHT", b.refresh, "LEFT", -6, 0)
+
+  local head = CreateFrame("Button", nil, b)
+  head:SetPoint("TOPLEFT", 10, -10)
+  head:SetSize(width - 20, 72)
+  head:SetScript("OnClick", function() if sel then W.TryOn(sel.itemID, sel.link) end end)
+  b.head = head
+  head:SetScript("OnEnter", function(self)
+    if not sel then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetItemByID(sel.itemID)
+    GameTooltip:Show()
+  end)
+  head:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  local back = head:CreateTexture(nil, "BACKGROUND")
+  back:SetAllPoints()
+  if not W.Atlas(back, "auctionhouse-itemheaderframe") then back:SetColorTexture(0, 0, 0, 0.35) end
+  b.icon = head:CreateTexture(nil, "ARTWORK")
+  b.icon:SetSize(44, 44)
+  b.icon:SetPoint("LEFT", 14, 0)
+  b.name = W.Label(head, "", "GameFontNormalLarge")
+  b.name:SetPoint("LEFT", 70, 0)
+  b.name:SetWidth(width - 104)
+  b.from = W.Label(head, "")
+  b.from:SetPoint("BOTTOMLEFT", 70, 8)
+
+  local function line(text, y)
+    local l = W.Label(b, text, "GameFontNormal")
+    l:SetPoint("TOPLEFT", 0, y)
+    l:SetWidth(LABEL_W)
+    l:SetJustifyH("RIGHT")
+    local value = W.Label(b, "", "GameFontHighlight")
+    value:SetPoint("LEFT", l, "RIGHT", 18, 0)
+    return value, l
+  end
+  local _, ql = line("Quantity", -102)
+  b.unit = line("Unit Price", -134)
+  b.total = line("Total Price", -164)
+  b.qty = W.Edit(b, 130, function() loadListings() end)
+  b.qty:SetPoint("LEFT", ql, "RIGHT", 22, 0)
   b.qty:SetNumeric(true)
   b.qty:SetScript("OnTextChanged", function(_, user)
     if not user then return end
@@ -1224,17 +1507,38 @@ local function buildBuy(b, width)
     drawBuy()
   end)
 
-  b.lines = {}
-  local y = -98
-  for i, font in ipairs({ "GameFontHighlight", "GameFontHighlightSmall", "GameFontHighlightSmall", "GameFontHighlightSmall" }) do
-    local l = W.Label(b, "", font)
-    l:SetPoint("TOPLEFT", 4, y)
-    l:SetWidth(width - 8)
-    b.lines[i] = l
-    y = y - (i == 1 and 40 or 34)
-  end
+  b.buy = W.Button(b, "Buy", 230, buyClicked)
+  b.buy:SetPoint("TOPLEFT", LABEL_W + 18, -190)
+  W.Tip(b.buy, "Shows the exact total first. Nothing is bought until you confirm it.")
 
-  b.add = W.Picker(b, width - 8, function()
+  -- Bidding, for things that don't stack.
+  _, b.bidLabel = line("Bid", -225)
+  b.bid = W.MoneyEdit(b, function() bidClicked() end, function() drawBuy() end)
+  b.bid:SetPoint("TOPLEFT", LABEL_W + 18, -221)
+  b.bid:Tip("What you bid: gold, silver, copper. It starts at the least you can bid.")
+  b.bidButton = W.Button(b, "Bid", 100, bidClicked)
+  b.bidButton:SetPoint("TOPLEFT", LABEL_W + 148, -220)
+  W.Tip(b.bidButton, "Bids on the marked auction. It asks first.")
+  b.notes = W.Label(b, "")
+  b.notesX = LABEL_W + 18
+  b.notes:SetPoint("TOPLEFT", b.notesX, -254)
+  b.notes:SetWidth(width - LABEL_W - 28)
+  b.notes:SetSpacing(4)
+
+  -- What's listed, cheapest first; the ones you'd buy are marked.
+  b.table = W.Table(page.prices, page.prices.inner, {
+    { title = "Price", width = 104, justify = "RIGHT", money = true },
+    { title = "Available", width = 0, justify = "RIGHT" },
+  }, function(row, r)
+    row:Money(1, r.unit or r.minBid, not r.unit and "|cff999999" or nil)
+    row.cells[2]:SetText(r.own >= r.qty and gray("yours " .. r.qty) or not r.unit and gray("bid only") or r.qty)
+    row.itemID = r.link and sel and sel.itemID -- for the tooltip
+  end, pickListing)
+  b.table:SetPoint("TOPLEFT", 4, -4)
+  b.table.isSelected = function(r) return sel ~= nil and sel.picked ~= nil and sel.picked[r] == true end
+
+  local half = math.floor((width - 28) / 2)
+  b.add = W.Picker(b, half, function()
     local out = {}
     for _, list in ipairs(ownLists()) do out[#out + 1] = { text = list.name, value = list.key } end
     out[#out + 1] = { text = gray("New list..."), value = false }
@@ -1249,17 +1553,12 @@ local function buildBuy(b, width)
     end)
   end)
   b.add:SetText("Add to list")
-  b.add:SetPoint("BOTTOMLEFT", 4, 64)
+  b.add:SetPoint("BOTTOMLEFT", 10, 8)
   W.Tip(b.add, "Put this item and quantity on one of your lists.")
 
-  b.find = W.Button(b, "Find in Buy tab", width - 8, findInBuyTab)
-  b.find:SetPoint("BOTTOMLEFT", 4, 36)
+  b.find = W.Button(b, "Find in Buy tab", half, findInBuyTab)
+  b.find:SetPoint("BOTTOMRIGHT", -10, 8)
   W.Tip(b.find, "Search for this item in Blizzard's own Buy tab.")
-
-  b.buy = W.Button(b, "Buy", width - 8, buyClicked)
-  b.buy:SetHeight(26)
-  b.buy:SetPoint("BOTTOMLEFT", 4, 6)
-  W.Tip(b.buy, "Asks the server for the exact price. Nothing is bought until you confirm the total.")
 end
 
 --------------------------------------------------------------------------------
@@ -1286,6 +1585,7 @@ end
 local function buildTree(nav, width, nRows, showSearch)
   local rows, offset, lines = {}, 0, {}
   local function pick(line)
+    if not closeItem() then return end
     local f, flip = treeFilter()
     local path = {}
     for i, name in ipairs(line.path) do path[i] = name end
@@ -1337,6 +1637,13 @@ local function buildTree(nav, width, nRows, showSearch)
   end
 end
 
+-- Only the page you see is kept up to date; the others are when they're shown.
+local function refreshMode(key)
+  if key == "lists" then drawList()
+  elseif flipTabs[key] then flipTabs[key].table:Resort()
+  else refreshResults(true) end
+end
+
 local function showMode(key)
   if not modes[key] then key = "search" end
   ns.db.mode = key
@@ -1346,22 +1653,24 @@ local function showMode(key)
     m.button:SetSelected(k == key)
   end
   status("")
-  if key == "lists" then drawList() end
+  refreshMode(key)
+  if flipTabs[key] then checkNext(flipTabs[key]) end
   drawTree()
 end
 
 ns.AddPanel("shop", function(p)
   panel = p
-  ns.Layout(p, true)
+  ns.Layout(p)
+  ns.ItemPage(p)
   local navW = p.nav.inner.width - 4
-  local modesY = -(p.nav.inner.height - 80 - #MODES * 22) -- just above Settings
+  local modesY = -(p.nav.inner.height + 2 - #MODES * 22) -- at the bottom
   local line = p.nav:CreateTexture(nil, "ARTWORK")
   line:SetColorTexture(0.6, 0.5, 0.3, 0.5)
   line:SetSize(navW, 1)
   line:SetPoint("TOPLEFT", 6, modesY + 5)
   buildTree(p.nav, navW, math.floor((-modesY - 6 - 18) / ROW_H), function() showMode("search") end)
   for i, m in ipairs(MODES) do
-    local b = W.NavButton(p.nav, m.name, navW, function() showMode(m.key) end)
+    local b = W.NavButton(p.nav, m.name, navW, function() if closeItem() then showMode(m.key) end end)
     b:SetPoint("TOPLEFT", 6, modesY - (i - 1) * 22)
     local mode = { button = b }
     mode.top = CreateFrame("Frame", nil, p.top)
@@ -1377,17 +1686,8 @@ ns.AddPanel("shop", function(p)
   buildFlip("vendor", modes.vendor)
   buildFlip("disenchant", modes.disenchant)
 
-  local box = CreateFrame("Frame", nil, p.box)
-  box:SetPoint("TOPLEFT", 4, -4)
-  box:SetPoint("BOTTOMRIGHT", -4, 4)
-  buildBuy(box, p.box.inner.width)
+  buildBuy(p.item)
 
-  p.onResize = function(width)
-    for _, m in pairs(modes) do
-      for _, x in ipairs(m.tables) do x:SetTableWidth(width) end
-    end
-  end
-  p.boxShown = true
   showMode(ns.db.mode or "search")
   drawBuy()
 end)
@@ -1398,17 +1698,70 @@ ns.On("TabShown", function(key)
   drawBuy()
 end)
 
+ns.On("ShowMarket", function()
+  if not panel then return end
+  searchTab.filterMenu:Refresh()
+  refilter()
+  drawBuy()
+end)
+
+-- Searches for a name from elsewhere, without the filters set before.
+function ns.SearchFor(name)
+  ns.SelectTab("shop")
+  if not (panel and closeItem()) then return end
+  for k in pairs(ns.db.search) do ns.db.search[k] = nil end
+  searchTab.filterMenu:Refresh()
+  searchTab.name:SetText(name)
+  showMode("search")
+  runSearch()
+end
+
 ns.On("ListsChanged", function()
   entryState = {}
   if modes.lists and modes.lists.list:IsShown() then drawList() end
 end)
 
+-- What was searched for, unless the setting keeps it. Emptied, not replaced:
+-- the filter menus hold on to these tables. Lists, Least profit and Chance stay.
+local function forget(db)
+  db.mode = nil
+  for _, f in ipairs({ db.search or {}, db.flipFilter_vendor or {}, db.flipFilter_disenchant or {} }) do
+    for k in pairs(f) do f[k] = nil end
+  end
+end
+
+local function startOver()
+  forget(ns.db)
+  sel, results, entryState = nil, {}, {}
+  if not panel then return end
+  searchTab.searched = false
+  searchTab.name:SetText("")
+  searchTab.filterMenu:Refresh()
+  refilter()
+  for kind, t in pairs(flipTabs) do
+    t.items, t.missing = nil, nil
+    t.table:SetItems({})
+    t.empty:SetText(FLIPS[kind].intro)
+    t.progress:SetText("")
+    t.filterMenu:Refresh()
+  end
+  for _, t in ipairs({ searchTab.plainTable, searchTab.bagTable, listTab.table, flipTabs.vendor.table, flipTabs.disenchant.table }) do
+    t.selected = nil
+  end
+  showMode("search")
+end
+
 ns.On("Closed", function()
   pricing = nil
+  for _, t in pairs(flipTabs) do t.checking = nil end
   F.Stop()
   if confirm then confirm:Hide() end
+  if not ns.db.keepBuy then startOver() end
   if panel then drawBuy() end
 end)
+
+-- The game may have quit or reloaded with the auction house open.
+ns.On("Loaded", function(db) if not db.keepBuy then forget(db) end end)
 
 -- Names and icons arrive a moment after results.
 local redraw
@@ -1417,10 +1770,8 @@ ns.On("ItemInfo", function()
   redraw = true
   C_Timer.After(0.2, function()
     redraw = false
-    refreshResults(true)
     if sel and sel.waitInfo then loadListings() else drawBuy() end
-    drawList()
-    for _, t in pairs(flipTabs) do t.table:Resort() end
+    refreshMode(ns.db.mode)
   end)
 end)
 

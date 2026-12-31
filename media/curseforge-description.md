@@ -9,7 +9,8 @@ Built for **WoW Forever**.
 ## Scan
 
 - Click **Scan prices**, or let it scan when you open the auction house. Blizzard allows one scan every 15 minutes.
-- Lowest price, market value and disenchant value show on item tooltips.
+- Lowest price, market value, vendor price and disenchant value show on item tooltips; turn off any you don't want, and put them in your own order.
+- **Look up** what any item goes for, wherever you are.
 
 ## Sage Buy
 
@@ -17,11 +18,13 @@ Built for **WoW Forever**.
 - **Shopping lists** with how many you want. See what the whole list costs, then buy one item after the other.
 - **Vendor profit**: items listed for less than a vendor pays.
 - **Disenchant**: gear worth more as materials.
+- **Bid** instead of buying, if you like.
 - You always see the total before you buy.
 
 ## Sage Sell
 
-- Everything in your bags you can sell, in one list with prices.
+- Everything in your bags you can sell, as icons by category, beside a simple form and what's listed now.
+- Sells a stack at a time, or all you have with **Max**.
 - Suggests a price from the live auctions, and warns you when a vendor pays more.
 - **Block** gear, tools or food so you don't sell them by mistake.
 
@@ -41,7 +44,8 @@ Built for **WoW Forever**.
 
 | Command | What it does |
 |---|---|
-| `/asage` | Open or leave the tabs at the auction house |
+| `/asage` | Open or leave the tabs at the auction house; elsewhere, look up an item |
+| `/asage lookup [name]` | See what an item goes for |
 | `/asage settings` | Open the settings |
 | `/asage scan` | Scan prices |
 | `/asage price` | See how old your prices are |

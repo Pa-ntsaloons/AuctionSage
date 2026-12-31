@@ -12,7 +12,7 @@ local pending
 
 -- Fired: "BuyConfirm" (p) when the total is ready to show,
 --        "BuyDone" (p, ok, message) when it's over, bought or not.
--- p: { kind, itemID, qty, unit, total, expected, auctionID, stage }
+-- p: { kind, itemID, qty, unit, total, expected, auctionID, listed, stage }
 local function finish(p, ok, msg)
   if pending == p then pending = nil end
   ns.Fire("BuyDone", p, ok, msg)
@@ -58,13 +58,27 @@ ns.Listen("COMMODITY_PURCHASE_FAILED", function()
   if p and p.kind == "commodity" and p.stage == "buying" then finish(p, false, "The purchase failed. Nothing was spent.") end
 end)
 
--- Other items: one auction, at its buyout price.
+-- Other items: one of them, at its buyout price. The listing may hold more.
 function B.Item(itemID, row)
   if pending then return end
-  pending = { kind = "item", itemID = itemID, qty = row.qty, unit = row.unit, total = row.price,
-    expected = row.price, auctionID = row.auctionID, stage = "confirm" }
+  pending = { kind = "item", itemID = itemID, qty = 1, unit = row.unit, total = row.unit,
+    expected = row.unit, auctionID = row.auctionID, listed = row.qty, stage = "confirm" }
   ns.Fire("BuyConfirm", pending)
 end
+
+-- A bid on one auction. The money leaves your bags now, and comes back by mail
+-- if someone bids more.
+function B.Bid(itemID, row, amount)
+  if pending then return end
+  pending = { kind = "bid", itemID = itemID, qty = 1, unit = amount, total = amount,
+    auctionID = row.auctionID, buyout = row.unit, stage = "confirm" }
+  ns.Fire("BuyConfirm", pending)
+end
+
+ns.Listen("BID_ADDED", function(auctionID)
+  local p = pending
+  if p and p.kind == "bid" and p.stage == "buying" and p.auctionID == auctionID then finish(p, true) end
+end)
 
 -- Called from the confirm button.
 function B.Confirm()
@@ -94,7 +108,9 @@ end)
 
 ns.Listen("AUCTION_HOUSE_SHOW_ERROR", function()
   local p = pending
-  if p and p.kind == "item" and p.stage == "buying" then finish(p, false, "The purchase failed. Nothing was spent.") end
+  if not (p and p.stage == "buying") then return end
+  if p.kind == "item" then finish(p, false, "The purchase failed. Nothing was spent.") end
+  if p.kind == "bid" then finish(p, false, "The bid failed. Nothing was spent.") end
 end)
 
 -- Called when the confirm window closes without buying.

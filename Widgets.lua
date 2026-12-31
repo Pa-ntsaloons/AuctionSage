@@ -43,6 +43,16 @@ function W.Skin(frame)
   frame:SetBackdropBorderColor(0.6, 0.55, 0.45, 1)
 end
 
+-- A Ctrl-click (or what the game's key bindings say) shows an item in the
+-- dressing room, as everywhere else in the game. True when it was one.
+function W.TryOn(itemID, link)
+  if not itemID or not IsModifiedClick("DRESSUP") then return false end
+  link = link or select(2, (C_Item and C_Item.GetItemInfo or GetItemInfo)(itemID))
+  local show = DressUpLink or DressUpItemLink
+  if link and show then show(link) end
+  return true
+end
+
 function W.Label(parent, text, font)
   local fs = parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlightSmall")
   fs:SetText(text or "")
@@ -55,6 +65,17 @@ function W.Button(parent, text, width, onClick)
   b:SetSize(width or 80, 22)
   b:SetText(text)
   if onClick then b:SetScript("OnClick", onClick) end
+  return b
+end
+
+-- The round arrow Blizzard has beside "Available", or a plain button.
+function W.Refresh(parent, onClick)
+  local ok, b = pcall(CreateFrame, "Button", nil, parent, "RefreshButtonTemplate")
+  if not (ok and b and b.Icon) then
+    if ok and b then b:Hide() end
+    return W.Button(parent, "Refresh", 70, onClick)
+  end
+  b:SetScript("OnClick", onClick)
   return b
 end
 
@@ -196,6 +217,16 @@ function W.Check(parent, text, onClick)
   return c
 end
 
+-- One of several choices, of which the page marks the chosen one.
+function W.Radio(parent, text, onClick)
+  local r = create("CheckButton", parent, "UIRadioButtonTemplate", "UICheckButtonTemplate")
+  r:SetSize(16, 16)
+  r.label = W.Label(r, text)
+  r.label:SetPoint("LEFT", r, "RIGHT", 3, 0)
+  r:SetScript("OnClick", onClick)
+  return r
+end
+
 -- A button that opens a list of choices below it.
 -- options(): array of { text, value }; onPick(value, text).
 local menu
@@ -282,8 +313,9 @@ end
 -- draw(row, item) fills row.cells[i] or calls row:Money(i, copper, color,
 -- text) (text: shown when copper is nil), and may set row.itemID for the
 -- tooltip. onClick(item, button). size: the { width, height } it fills.
+-- A column with hidden = function() takes no room while that returns true.
 -- at: where the column stands from the left, when that isn't its number.
--- t:SetTableWidth(width) makes it narrower or wider.
+-- t.selected: the item marked, or t.isSelected(item) to mark several.
 -- sortName: where the player's choice is kept. default: { key, desc } to
 -- start with; without one a third click goes back to the list's own order.
 local BAR = 14
@@ -297,9 +329,9 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
   ns.db.sorts = ns.db.sorts or {}
   local sorts = ns.db.sorts
   t:EnableMouseWheel(true)
-  local fixed, order = 0, {}
+  local order = {}
+  local function isHidden(c) return c.hidden ~= nil and c.hidden() end
   for i, c in ipairs(columns) do
-    fixed = fixed + c.width
     order[i] = c
     c.at = c.at or i
   end
@@ -329,7 +361,13 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
     t.heads[i] = h
   end
 
-  local function current() return sorts[sortName] or default end
+  local function current()
+    local by = sorts[sortName] or default
+    for _, c in ipairs(columns) do
+      if by and c.key == by.key and isHidden(c) then return default end
+    end
+    return by
+  end
 
   function t:SortBy(c)
     local now = current()
@@ -354,18 +392,24 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
       if on and h.hasArrow then h.arrow:SetTexCoord(0, 1, by.desc and 0 or 1, by.desc and 1 or 0) end
       h.label:SetFontObject(on and "GameFontNormalSmall" or "GameFontHighlightSmall")
     end
-    local list = {}
-    for i, item in ipairs(items) do list[i] = { item = item, n = i, v = column and column.value(item) } end
+    local list, place, values = {}, {}, {}
+    for i, item in ipairs(items) do
+      list[i] = item
+      if column then
+        local v = column.value(item)
+        place[item], values[item] = i, type(v) == "string" and W.NameOrder(v) or v
+      end
+    end
     if column then
       table.sort(list, function(a, b)
-        if a.v == b.v then return a.n < b.n end
-        if a.v == nil then return false end
-        if b.v == nil then return true end
-        if by.desc then return a.v > b.v end
-        return a.v < b.v
+        local x, y = values[a], values[b]
+        if x == y then return place[a] < place[b] end
+        if x == nil then return false end
+        if y == nil then return true end
+        if by.desc then return x > y end
+        return x < y
       end)
     end
-    for i, e in ipairs(list) do list[i] = e.item end
     return list
   end
 
@@ -422,7 +466,10 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
         part:SetText(show and ((color or "|cffffffff") .. v .. "|r" .. W.Coin(coin, 10)) or "")
       end
     end
-    r:SetScript("OnClick", function(self, button) if self.item then onClick(self.item, button) end end)
+    r:SetScript("OnClick", function(self, button)
+      if not self.item or W.TryOn(self.itemID or self.item.itemID, self.item.link) then return end
+      onClick(self.item, button)
+    end)
     r:SetScript("OnEnter", function(self)
       local id = self.itemID or (self.item and self.item.itemID)
       if not id then return end
@@ -437,15 +484,19 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
 
   function t:SetTableWidth(total)
     local width, x = total - BAR, 0
+    self.total = total
     self:SetWidth(total)
+    local fixed = 0
+    for _, c in ipairs(columns) do fixed = fixed + (isHidden(c) and 0 or c.width) end
     for _, c in ipairs(order) do
-      c.x, c.w = x, c.width > 0 and c.width or (width - fixed)
+      c.x, c.w = x, isHidden(c) and 0 or c.width > 0 and c.width or (width - fixed)
       x = x + c.w
     end
     for i, c in ipairs(columns) do
       self.heads[i]:ClearAllPoints()
       self.heads[i]:SetPoint("TOPLEFT", c.x, 0)
-      self.heads[i]:SetSize(c.w, HEADER)
+      self.heads[i]:SetSize(math.max(1, c.w), HEADER)
+      self.heads[i]:SetShown(not isHidden(c))
     end
     for _, r in ipairs(self.rows) do
       r:SetWidth(width)
@@ -458,8 +509,10 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
         r.cells[n]:ClearAllPoints()
         r.cells[n]:SetPoint("LEFT", c.x + left, 0)
         r.cells[n]:SetWidth(math.max(1, c.w - left - 8))
+        r.cells[n]:SetShown(not isHidden(c))
         for coin, part in ipairs(r.coins[n] or {}) do
           part:ClearAllPoints()
+          part:SetShown(not isHidden(c))
           part:SetPoint("RIGHT", r, "LEFT", c.x + c.w - 5 - (3 - coin) * 27, 0)
         end
       end
@@ -496,6 +549,12 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
   function t:SetItems(items, keepOffset)
     self.raw = items
     self.items = sorted(items)
+    if self.isFirst then -- some stay on top, whatever it's sorted by
+      local top, rest = {}, {}
+      for _, x in ipairs(self.items) do table.insert(self.isFirst(x) and top or rest, x) end
+      for _, x in ipairs(rest) do top[#top + 1] = x end
+      self.items = top
+    end
     if not keepOffset then self.offset = 0 end
     self:Draw()
   end
@@ -514,16 +573,29 @@ function W.Table(parent, size, columns, draw, onClick, sortName, default)
       r:SetShown(item ~= nil)
       if item then
         draw(r, item)
-        r.selected:SetShown(item == self.selected)
+        if self.isSelected then r.selected:SetShown(self.isSelected(item))
+        else r.selected:SetShown(item == self.selected) end
       end
     end
   end
 
   -- Again in order, when what it sorts by has changed (names load late).
-  function t:Resort() self:SetItems(self.raw, true) end
+  function t:Resort() self:SetItems(self.raw or {}, true) end
 
   t:SetItems({})
+  for _, c in ipairs(columns) do
+    if c.hidden then
+      ns.On("ShowMarket", function() t:SetTableWidth(t.total); t:Resort() end)
+      break
+    end
+  end
   return t
+end
+
+-- A name to sort by, so that Page 2 comes before Page 12: every number in it
+-- gets the same length.
+function W.NameOrder(name)
+  return (name:gsub("%d+", function(n) return ("0"):rep(10 - #n) .. n end))
 end
 
 -- A yes/no box in the middle of the screen. text may hold several lines.

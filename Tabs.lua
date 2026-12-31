@@ -16,10 +16,10 @@ local BOTTOM = 27    -- the strip along the bottom, where your money shows
 local MONEY_W = 200  -- the left end of that strip, with your money, stays visible
 
 -- The parts of a page, like Blizzard's: a bar beside the portrait, a column
--- on the left, the list, and (Buy, Sell) a box on the right.
+-- on the left and the list. Sell has its own: see ns.SellLayout.
 local PORTRAIT_W, PORTRAIT_H = 58, 36 -- the corner the portrait needs, from below the title bar
 local NAV_W, BOX_W, GAP = 142, 204, 2
-local FOOTER_H = 84
+local BAGS_W, FORM_W = 240, 270 -- Sell: your bags, then the form, then what's listed
 
 -- Other addons' tabs we know of, so ours go after them.
 local OTHER_TABS = { "CheapUpgradesAHTab_upgrades", "CheapUpgradesAHTab_alts" }
@@ -28,45 +28,89 @@ local root, host, strip
 local buttons, panels, builders = {}, {}, {}
 local current
 
--- Gives a page its parts: p.top, p.nav, p.list, p.box (if boxed) and
--- p.status (one line in the bottom strip). p.nav, p.list and p.box say how
--- much room is inside them: .inner = { width, height }.
-function ns.Layout(p, boxed)
-  local W = ns.W
+local function part(p, x, y, w, h, atlas)
+  local f = ns.W.Inset(p, atlas)
+  f:SetPoint("TOPLEFT", x, -y)
+  f:SetSize(w, h)
+  f.inner = { width = w - 8, height = h - 8 }
+  return f
+end
+
+local function statusLine(p)
+  p.status = ns.W.Label(p, "")
+  p.status:SetPoint("LEFT", strip, "LEFT", 10, 0)
+  p.status:SetPoint("RIGHT", strip, "RIGHT", -10, 0)
+  p.status:SetWordWrap(false)
+end
+
+-- Gives a page its parts: p.top, p.nav, p.list and p.status (one line in the
+-- bottom strip). p.nav and p.list say how much room is inside them:
+-- .inner = { width, height }. wide: no p.nav, the list takes its place.
+function ns.Layout(p, wide)
   local width, height = ns.PanelSize()
   local bodyH = height - PORTRAIT_H - GAP
   p.top = CreateFrame("Frame", nil, p)
   p.top:SetPoint("TOPLEFT", PORTRAIT_W + 6, -4)
   p.top:SetPoint("BOTTOMRIGHT", p, "TOPRIGHT", -6, -PORTRAIT_H + 2)
 
-  local function part(x, w, atlas)
-    local f = W.Inset(p, atlas)
-    f:SetPoint("TOPLEFT", x, -PORTRAIT_H - GAP)
-    f:SetSize(w, bodyH)
-    f.inner = { width = w - 8, height = bodyH - 8 }
-    return f
-  end
-  p.nav = part(0, NAV_W, "auctionhouse-background-categories")
-  local listX = NAV_W + GAP
-  local listW = width - listX - (boxed and BOX_W + GAP or 0)
-  p.list = part(listX, listW, "auctionhouse-background-index")
-  if boxed then
-    p.box = part(listX + listW + GAP, BOX_W, "auctionhouse-background-sell-right")
-    -- Without the box the list takes its room. p.onResize(width inside the list).
-    function p:SetBoxShown(on)
-      if self.boxShown == on then return end
-      self.boxShown = on
-      self.box:SetShown(on)
-      self.list:SetWidth(on and listW or width - listX)
-      self.list.inner.width = (on and listW or width - listX) - 8
-      if self.onResize then self.onResize(self.list.inner.width) end
-    end
-  end
+  local x = wide and 0 or NAV_W + GAP
+  if not wide then p.nav = part(p, 0, PORTRAIT_H + GAP, NAV_W, bodyH, "auctionhouse-background-categories") end
+  p.list = part(p, x, PORTRAIT_H + GAP, width - x, bodyH, "auctionhouse-background-index")
+  statusLine(p)
+end
 
-  p.status = W.Label(p, "")
-  p.status:SetPoint("LEFT", strip, "LEFT", 10, 0)
-  p.status:SetPoint("RIGHT", strip, "RIGHT", -10, 0)
-  p.status:SetWordWrap(false)
+-- Sell, from left to right in the order you use it: p.bags (under the portrait,
+-- with p.top beside that), p.form from top to bottom, p.list, and p.status.
+function ns.SellLayout(p)
+  local width, height = ns.PanelSize()
+  local formX = BAGS_W + GAP
+  p.top = CreateFrame("Frame", nil, p)
+  p.top:SetPoint("TOPLEFT", PORTRAIT_W + 8, 0)
+  p.top:SetSize(BAGS_W - PORTRAIT_W - 12, PORTRAIT_H)
+  p.bags = part(p, 0, PORTRAIT_H + GAP, BAGS_W, height - PORTRAIT_H - GAP, "auctionhouse-background-categories")
+  p.form = part(p, formX, GAP, FORM_W, height - GAP, "auctionhouse-background-sell-left")
+  p.list = part(p, formX + FORM_W + GAP, GAP, 100, height - GAP, "auctionhouse-background-index")
+  -- Without the bags, the form goes in their place, under the portrait, and the
+  -- list gets the room.
+  function p:ShowBags(on)
+    self.top:SetShown(on)
+    self.bags:SetShown(on)
+    local x, y = on and formX or 0, on and GAP or PORTRAIT_H + GAP
+    self.form:ClearAllPoints()
+    self.form:SetPoint("TOPLEFT", x, -y)
+    self.form:SetHeight(height - y)
+    local listX = x + FORM_W + GAP
+    self.list:ClearAllPoints()
+    self.list:SetPoint("TOPLEFT", listX, -GAP)
+    self.list:SetWidth(width - listX)
+    self.list.inner.width = width - listX - 8
+  end
+  p:ShowBags(true)
+  statusLine(p)
+end
+
+-- The page of one item, like Blizzard's: it takes the place of the list, with
+-- a bar on top, the item below it, and what's listed on the right.
+-- p.item has .bar, .main and .prices; p:ShowItem(on) swaps it with the list.
+local BAR_H = 28
+
+function ns.ItemPage(p)
+  local item = CreateFrame("Frame", nil, p)
+  item:SetAllPoints(p.list)
+  item.bar = CreateFrame("Frame", nil, item)
+  item.bar:SetPoint("TOPLEFT")
+  item.bar:SetPoint("TOPRIGHT")
+  item.bar:SetHeight(BAR_H)
+  local width, height = p.list.inner.width + 8, p.list.inner.height + 8 - BAR_H
+  local mainW = width - BOX_W - GAP
+  item.main = part(item, 0, BAR_H, mainW, height, "auctionhouse-background-buy-commodities")
+  item.prices = part(item, mainW + GAP, BAR_H, BOX_W, height, "auctionhouse-background-index")
+  item:Hide()
+  p.item = item
+  function p:ShowItem(on)
+    self.item:SetShown(on)
+    self.list:SetShown(not on)
+  end
 end
 
 local function safe(fn, ...) if type(fn) == "function" then pcall(fn, ...) end end
@@ -115,6 +159,23 @@ end
 
 function ns.CurrentTab() return current end
 
+function ns.ToggleTabs()
+  if current then ns.LeaveTabs(true) else ns.SelectTab(ns.db.tab or "shop") end
+end
+
+-- The cog: opens the settings, and again goes back to where you were.
+local before
+function ns.ToggleSettings()
+  if current ~= "settings" then
+    before = current
+    ns.SelectTab("settings")
+  elseif before then
+    ns.SelectTab(before)
+  else
+    ns.LeaveTabs(true)
+  end
+end
+
 local hooked = {}
 local function hookOthers()
   for _, t in ipairs(otherTabs()) do
@@ -147,6 +208,62 @@ local function tabGap()
   return -14
 end
 
+-- Right-clicking an item in your bags makes the game open Blizzard's Sell tab.
+-- If you were on Sage Sell, or the setting says so (db.bagToSell), show that with
+-- the item instead. Within the same moment, so you don't see it.
+-- switched, leftSell: when Blizzard's view last changed, and took over from Sage Sell.
+local switched, leftSell, handled
+local function backToSell(bag, slot, button)
+  local now = GetTime()
+  if not (bag and slot) or handled == now then return end
+  -- Dropping an item on Blizzard's own Sell page isn't a right-click: leave it there.
+  local always = ns.db.bagToSell and button == "RightButton"
+  if not (always or current == "sell" or leftSell == now) then return end
+  leftSell, handled = nil, now
+  if current ~= "sell" then ns.SelectTab("sell") end
+  ns.SellFromBag(bag, slot)
+end
+
+local function hookBagClicks()
+  if AuctionHouseFrame.SetPostItem then
+    hooksecurefunc(AuctionHouseFrame, "SetPostItem", function(_, loc)
+      if loc and loc.GetBagAndSlot then 
+        local bag, slot = loc:GetBagAndSlot()
+        backToSell(bag, slot, GetMouseButtonClicked and GetMouseButtonClicked())
+      end
+    end)
+  end
+  -- In case this client's bags open the Sell tab some other way.
+  if ContainerFrameItemButton_OnClick then
+    hooksecurefunc("ContainerFrameItemButton_OnClick", function(b, button)
+      if button ~= "RightButton" or switched ~= GetTime() then return end
+      backToSell(b.GetBagID and b:GetBagID() or b:GetParent():GetID(), b:GetID(), button)
+    end)
+  end
+end
+
+-- While several of an item are being posted, Blizzard's Sell form darkens itself,
+-- with a layer above everything of ours: unseen while our pages cover the form.
+-- Only its look changes. Hiding it, or the form, would stop the posting.
+-- Nor does it hear of our lookups meanwhile: it may still hold an item you've
+-- since posted from Sage Sell, and that's an error in it.
+local LOOKUPS = { "ITEM_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_ADDED" }
+
+local function dimSellForm(on)
+  local form = AuctionHouseFrame.ItemSellFrame
+  local dark = form and form.DisabledOverlay
+  if not dark then return end
+  dark:SetAlpha(on and 1 or 0)
+  dark:EnableMouse(on)
+  for _, event in ipairs(LOOKUPS) do
+    if not on then
+      form:UnregisterEvent(event)
+    elseif form:IsVisible() then -- it listens only while it shows
+      form:RegisterEvent(event)
+    end
+  end
+end
+
 local function build()
   host = CreateFrame("Frame", "AuctionSageHost", AuctionHouseFrame)
   -- Above everything in Blizzard's views (its Auctions view has parts well
@@ -168,7 +285,16 @@ local function build()
   upper:SetPoint("BOTTOMRIGHT", host, "TOPRIGHT", 0, -PORTRAIT_H)
   lower:SetPoint("TOPLEFT", 0, -PORTRAIT_H)
   lower:SetPoint("BOTTOMRIGHT")
+  -- The portrait is round: cover what's left of that corner around it, or
+  -- Blizzard's view underneath shows there.
+  for _, from in ipairs({ { 48, 0 }, { 0, 33 }, { 40, 25 } }) do
+    local t = rock(host)
+    t:SetPoint("TOPLEFT", from[1], -from[2])
+    t:SetPoint("BOTTOMRIGHT", host, "TOPLEFT", PORTRAIT_W, -PORTRAIT_H)
+  end
   host:Hide()
+  host:SetScript("OnShow", function() dimSellForm(false) end)
+  host:SetScript("OnHide", function() dimSellForm(true) end)
 
   -- The strip along the bottom holds Blizzard's buttons for the view
   -- underneath (Cancel Auction, Buyout...): covered too, all but your money.
@@ -177,19 +303,6 @@ local function build()
   strip:SetPoint("BOTTOMRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", -4, 3)
   strip:EnableMouse(true)
   rock(strip):SetAllPoints()
-
-  -- Bottom of the left column, the same on every tab: AuctionSage_Share puts
-  -- its "Share scans" box here.
-  local footer = CreateFrame("Frame", "AuctionSageFooter", host)
-  footer:SetFrameLevel((host:GetFrameLevel() or 1) + 20)
-  footer:SetPoint("BOTTOMLEFT", 6, 6)
-  footer:SetSize(NAV_W - 12, FOOTER_H - 8)
-  local settings = ns.W.Button(footer, "Settings", NAV_W - 12, function()
-    if current == "settings" then ns.SelectTab(ns.db.tab or "shop") else ns.SelectTab("settings") end
-  end)
-  settings:SetPoint("TOPLEFT")
-  ns.W.Tip(settings, "Which page opens first, and scanning when the auction house opens.")
-  AS.Fire("ScanPanel", footer)
 
   root = CreateFrame("Frame", nil, AuctionHouseFrame)
   root:SetSize(10, 10)
@@ -214,7 +327,12 @@ local function build()
   place()
 
   -- Blizzard's tabs (or anything that changes its view) put ours away.
-  hooksecurefunc(AuctionHouseFrame, "SetDisplayMode", function() ns.LeaveTabs(true) end)
+  hooksecurefunc(AuctionHouseFrame, "SetDisplayMode", function()
+    switched = GetTime()
+    if current == "sell" then leftSell = switched end
+    ns.LeaveTabs(true)
+  end)
+  hookBagClicks()
 end
 
 function ns.SelectTab(key)
@@ -266,7 +384,8 @@ SlashCmdList.AUCTIONSAGE = function(msg)
   local cmd, rest = (msg or ""):match("^%s*(%S*)%s*(.*)$")
   if cmd:lower() == "scan" then return ns.ScanCommand(rest) end
   if cmd:lower() == "price" then return ns.PriceCommand(rest) end
-  if not ns.isOpen then return AuctionSageLib.Print("Open the auction house first.") end
-  if (msg or ""):lower():match("^%s*settings") then return ns.SelectTab("settings") end
-  if current then ns.LeaveTabs(true) else ns.SelectTab(ns.db.tab or "shop") end
+  if cmd:lower() == "settings" then return ns.OpenSettings() end
+  if cmd:lower() == "lookup" then return ns.Lookup(rest) end
+  if cmd ~= "" then return ns.Lookup(cmd .. (rest ~= "" and " " .. rest or "")) end
+  if ns.isOpen then ns.ToggleTabs() else ns.ToggleLookup() end
 end

@@ -3,7 +3,7 @@
 ## Notes: Scans the auction house, shows prices in tooltips, and adds tabs to search and buy, sell from your bags, and manage your auctions.
 ## Category: Auction House
 ## Author: Pa_nts
-## Version: 1.0.0
+## Version: 1.1.0
 ## IconTexture: Interface\Icons\INV_Misc_Coin_01
 ## SavedVariables: AuctionSageDB
 ## OptionalDeps: AuctionSage_Data, Auctionator
@@ -12,6 +12,7 @@ Core.lua
 Scan.lua
 Tooltip.lua
 Query.lua
+Check.lua
 Lists.lua
 API.lua
 Buy.lua
@@ -22,5 +23,7 @@ Panel.lua
 Tabs.lua
 Shop.lua
 Settings.lua
+Lookup.lua
+MinimapButton.lua
 Sell.lua
 Auctions.lua

@@ -5,15 +5,25 @@ local AS = AuctionSageLib
 local frame = CreateFrame("Frame")
 local handlers = {}
 
+-- The rest only matter while the auction house is open, and some come many
+-- times a second elsewhere (errors in combat, items loading).
+local ALWAYS = { ADDON_LOADED = true, PLAYER_ENTERING_WORLD = true, AUCTION_HOUSE_SHOW = true, AUCTION_HOUSE_CLOSED = true }
+
 function ns.Listen(event, fn)
   local list = handlers[event]
   if not list then
     list = {}
     handlers[event] = list
     -- Unknown events are an error, and not every client has every event.
-    pcall(frame.RegisterEvent, frame, event)
+    if ALWAYS[event] or ns.isOpen then pcall(frame.RegisterEvent, frame, event) end
   end
   list[#list + 1] = fn
+end
+
+local function listenAll(on)
+  for event in pairs(handlers) do
+    if not ALWAYS[event] then pcall(on and frame.RegisterEvent or frame.UnregisterEvent, frame, event) end
+  end
 end
 
 frame:SetScript("OnEvent", function(_, event, ...)
@@ -46,6 +56,7 @@ ns.Listen("ADDON_LOADED", function(name)
   local build = GetBuildInfo and select(4, GetBuildInfo())
   if db.factsBuild ~= build then db.facts, db.factsBuild = {}, build end
   db.facts = db.facts or {}
+  ns.PackFacts(db.facts)
   db.buyBlocked, db.postBlocked = nil, nil -- try again each session
   ns.db = db
   ns.Fire("Loaded", db)
@@ -54,12 +65,14 @@ end)
 ns.isOpen = false
 ns.Listen("AUCTION_HOUSE_SHOW", function()
   ns.isOpen = true
+  listenAll(true)
   -- Blizzard loads its auction window on this same event; let it finish.
   C_Timer.After(0, function() if ns.isOpen then ns.Fire("Open") end end)
 end)
 ns.Listen("AUCTION_HOUSE_CLOSED", function()
   ns.isOpen = false
   ns.Fire("Closed")
+  listenAll(false)
 end)
 
 -- "12", "1.5", "1g 50s", "75s", "20c" -> copper. nil if it isn't money.
@@ -87,18 +100,40 @@ function ns.ItemInfo(itemID)
   return name, quality, icon
 end
 
--- { q = quality, lvl = required level, sell = vendor price, class, stack }
--- of an item, or nil while the game is still loading it.
+-- An item's details are kept as one number each, as there are thousands.
+-- From its low end: quality, required level, class, whether it stacks, and
+-- what a vendor pays.
+local Q, LVL, CLASS, STACK = 16, 128, 32, 2
+
+local function pack(quality, level, sell, class, stack)
+  return math.min(quality or 0, Q - 1) + Q * (math.min(level or 0, LVL - 1) + LVL * (math.min(class or 0, CLASS - 1)
+    + CLASS * (((stack or 1) > 1 and 1 or 0) + STACK * (sell or 0))))
+end
+
+-- Early versions kept a table for each.
+function ns.PackFacts(facts)
+  for id, f in pairs(facts) do
+    if type(f) == "table" then facts[id] = pack(f.q, f.lvl, f.sell, f.class, f.stack) end
+  end
+end
+
+-- Quality, required level, vendor price, class and whether it stacks; or nil
+-- while the game is still loading the item.
 function ns.ItemFacts(itemID)
   local facts = ns.db and ns.db.facts
   local f = facts and facts[itemID]
-  if f then return f end
-  if not getItemInfo then return nil end
-  local name, _, quality, _, minLevel, _, _, stack, _, _, sell, classID = getItemInfo(itemID)
-  if not name then return nil end
-  f = { q = quality, lvl = minLevel or 0, sell = sell or 0, class = classID, stack = stack or 1 }
-  if facts then facts[itemID] = f end
-  return f
+  if not f then
+    if not getItemInfo then return nil end
+    local name, _, quality, _, minLevel, _, _, stack, _, _, sell, classID = getItemInfo(itemID)
+    if not name then return nil end
+    f = pack(quality, minLevel, sell, classID, stack)
+    if facts then facts[itemID] = f end
+  end
+  local quality = f % Q; f = (f - quality) / Q
+  local level = f % LVL; f = (f - level) / LVL
+  local class = f % CLASS; f = (f - class) / CLASS
+  local stacks = f % STACK
+  return quality, level, (f - stacks) / STACK, class, stacks == 1
 end
 
 local instant = C_Item and C_Item.GetItemInfoInstant or GetItemInfoInstant
@@ -145,6 +180,71 @@ function ns.BagCount(itemID)
 end
 
 function ns.Money(copper) return AS.Money(math.floor((copper or 0) + 0.5)) end
+
+local COIN = "%s|TInterface\\MoneyFrame\\UI-%sIcon:0:0:2:0|t"
+
+-- How wide text is in a font, or nil when it can't be told. Measured away from
+-- any tooltip: in combat the game can keep sizes on a tooltip secret, and
+-- calculating with a secret is an error.
+local ruler
+function ns.TextWidth(text, font, size, flags)
+  if not ruler then
+    ruler = UIParent:CreateFontString(nil, "ARTWORK", "GameTooltipText")
+    ruler:Hide()
+  end
+  ruler:SetFont(font, size, flags)
+  ruler:SetText(text)
+  local width = ruler:GetStringWidth()
+  if not width or (issecretvalue and issecretvalue(width)) or width == 0 then return nil end
+  return width
+end
+
+-- The room any two digits need in a font: digits differ in width (a 1 is narrow).
+local pairWidths = {}
+function ns.PairWidth(font, size, flags)
+  local key = font .. size .. (flags or "")
+  if not pairWidths[key] then
+    local most = 0
+    for d = 0, 9 do
+      local width = ns.TextWidth(d .. d, font, size, flags)
+      if not width then return nil end
+      most = math.max(most, width)
+    end
+    pairWidths[key] = most
+  end
+  return pairWidths[key]
+end
+
+-- Two digits, with a blank in front of narrow ones so they all take the same room.
+local pairText = {}
+local function twoDigits(n)
+  if pairText[n] then return pairText[n] end
+  local text = ("%02d"):format(n)
+  local font, size, flags
+  if GameTooltipText then font, size, flags = GameTooltipText:GetFont() end
+  local most = font and size and ns.PairWidth(font, size, flags)
+  local width = most and ns.TextWidth(text, font, size, flags)
+  if not width then return text end -- can't tell now: try again next time
+  local blank = math.floor(most - width + 0.5)
+  if blank > 0 then text = ("|TInterface\\Common\\spacer:1:%d|t"):format(blank) .. text end
+  pairText[n] = text
+  return text
+end
+
+-- Whether to show market values and shares of them (a setting). They still price
+-- disenchant materials, and still warn before a very bad deal.
+function ns.ShowsMarket() return ns.db ~= nil and ns.db.showMarket ~= false end
+
+-- Money for tooltips: every coin after the first is shown with two digits, so
+-- 7 silver is 7s 00c and 1 gold is 1g 00s 00c, and the coins line up.
+function ns.TipMoney(copper)
+  copper = math.floor((copper or 0) + 0.5)
+  local g, s, c = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+  if copper < 100 then return COIN:format(c, "Copper") end
+  local text = COIN:format(g > 0 and twoDigits(s) or s, "Silver") .. " " .. COIN:format(twoDigits(c), "Copper")
+  if g == 0 then return text end
+  return COIN:format(BreakUpLargeNumbers and BreakUpLargeNumbers(g) or g, "Gold") .. " " .. text
+end
 
 -- Copper as text you can type back: 12345 -> "1g 23s 45c".
 function ns.MoneyText(copper)

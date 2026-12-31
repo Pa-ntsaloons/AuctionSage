@@ -25,7 +25,7 @@ end
 local function isCommodity(a)
   local info = Q.KeyInfo(a.itemKey)
   if info then return info.isCommodity end
-  return ((ns.ItemFacts(a.itemID) or {}).stack or 1) > 1
+  return select(5, ns.ItemFacts(a.itemID)) or false
 end
 
 -- What an auction's row says about its price, and its color.
@@ -105,13 +105,12 @@ local function read()
         seconds = info.timeLeftSeconds, band = info.timeLeft, bidder = info.bidder, bid = info.bidAmount,
         buyout = info.buyoutAmount,
       }
-      -- Commodities give the price of one; items the whole auction, and so
-      -- does anything that has sold.
+      -- The price is for one, except for what has sold: that's for all of it.
       if a.status == SOLD then
         a.soldFor = info.buyoutAmount or info.bidAmount
         a.unit = a.soldFor and math.ceil(a.soldFor / qty)
       elseif info.buyoutAmount then
-        a.unit = isCommodity(a) and info.buyoutAmount or math.ceil(info.buyoutAmount / qty)
+        a.unit = info.buyoutAmount
       end
       auctions[#auctions + 1] = a
     end
@@ -224,7 +223,7 @@ end
 
 ns.AddPanel("auctions", function(p)
   panel = p
-  ns.Layout(p, false)
+  ns.Layout(p)
   p.count = W.Label(p.top, "", "GameFontHighlight")
   p.count:SetPoint("LEFT", 2, 0)
   p.count:SetPoint("RIGHT", -146, 0)
@@ -272,10 +271,21 @@ ns.AddPanel("auctions", function(p)
     row.icon:SetTexture(ns.Icon(a.itemID))
     row.cells[1]:SetText(name and ("%s (%d)"):format(name, a.qty) or gray("loading..."))
     row.cells[1]:SetTextColor(ns.QualityColor(quality))
+    row.icon:SetDesaturated(a.status == SOLD)
+    row.icon:SetAlpha(a.status == SOLD and 0.6 or 1)
+    if a.status == SOLD then -- as in Blizzard's list
+      row.cells[1]:SetText(("|cff40ff40Sold:|r %s (%d)"):format(name or "loading...", a.qty))
+      row.cells[1]:SetTextColor(0.6, 0.6, 0.6)
+      row:Money(2, nil, nil, gray("Incoming:"))
+      row:Money(3, a.soldFor and afterCut(a.soldFor), nil, gray("-"))
+      row.cells[4]:SetText(a.seconds and gray(ns.TimeLeft(a.seconds)) or "")
+      row.cells[5]:SetText("") -- the name says it
+      return
+    end
     row:Money(2, a.unit, nil, gray("bid only"))
     local c = checks[a.key]
     row:Money(3, c and c.done and c.lowest or nil, nil, gray(c and c.done and "only yours" or "-"))
-    row.cells[4]:SetText(a.status == SOLD and "" or ns.TimeLeft(a.seconds, a.band))
+    row.cells[4]:SetText(ns.TimeLeft(a.seconds, a.band))
     local text, r, g, b = standing(a)
     row.cells[5]:SetText(text)
     row.cells[5]:SetTextColor(r, g, b)
@@ -287,8 +297,14 @@ ns.AddPanel("auctions", function(p)
     sel = a
     draw(true)
   end, "auctions", { key = "name" })
+  list.isFirst = function(a) return a.status == SOLD end
   list.extraTooltip = function(tip, a)
-    if a.status ~= SOLD and not refused then tip:AddLine("Shift-click to cancel this auction, without asking.", 0.25, 1, 0.25, true) end
+    if a.status == SOLD then
+      if a.soldFor then tip:AddLine(("Sold for %s. You get %s after Blizzard's 5%% cut."):format(ns.Money(a.soldFor), ns.Money(afterCut(a.soldFor))), 0.25, 1, 0.25, true) end
+      if a.seconds then tip:AddLine(("The money is in your mailbox in about %s."):format(ns.TimeLeft(a.seconds)), 0.25, 1, 0.25, true) end
+      return
+    end
+    if not refused then tip:AddLine("Shift-click to cancel this auction, without asking.", 0.25, 1, 0.25, true) end
   end
   list:SetPoint("TOPLEFT", 4, -4)
   draw()

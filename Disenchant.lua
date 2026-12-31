@@ -72,19 +72,82 @@ function D.MaterialPrice(itemID)
   return p.market > 0 and p.market or p.min
 end
 
+-- Items of the same quality, class and level give the same: worked out once,
+-- until a price changes.
+local known, knownAt, knownKey = {}, nil, nil
+
+local function kindOf(itemID)
+  local quality, level, _, class = ns.ItemFacts(itemID)
+  if not quality then return nil end
+  local key = AS.HomeKey()
+  if knownAt ~= AS.pricesAt or knownKey ~= key then known, knownAt, knownKey = {}, AS.pricesAt, key end
+  local id = quality + 16 * (level + 128 * class)
+  local k = known[id]
+  if not k then
+    k = { yield = D.Yield(quality, level, class) }
+    known[id] = k
+  end
+  return k
+end
+
 -- Value of disenchanting one, the yield, and whether any material had no
 -- price (counted as nothing). nil if it can't be disenchanted or isn't loaded.
 function D.Value(itemID)
-  local f = ns.ItemFacts(itemID)
-  if not f then return nil end
-  local yield = D.Yield(f.q, f.lvl, f.class)
-  if not yield then return nil end
-  local value, missing = 0, false
-  for _, y in ipairs(yield) do
-    local price = D.MaterialPrice(y[1])
-    if price then value = value + y[2] * y[3] * price else missing = true end
+  local k = kindOf(itemID)
+  if not (k and k.yield) then return nil end
+  if not k.value then
+    local value, missing = 0, false
+    for _, y in ipairs(k.yield) do
+      local price = D.MaterialPrice(y[1])
+      if price then value = value + y[2] * y[3] * price else missing = true end
+    end
+    k.value, k.missing = math.floor(value), missing
   end
-  return math.floor(value), yield, missing
+  return k.value, k.yield, k.missing
+end
+
+-- The least and most each middle count stands for.
+local RANGE = { [1] = { 1, 1 }, [1.5] = { 1, 2 }, [2] = { 1, 3 }, [2.5] = { 2, 3 }, [3.5] = { 2, 5 }, [5] = { 4, 6 } }
+local KEEP = 0.95 -- the materials are sold at the auction house too
+
+-- Everything one can turn into: array of { copper you'd keep, chance }, best
+-- first, chances adding up to 1. nil as for D.Value. No price counts as 0.
+local function outcomes(itemID)
+  local k = kindOf(itemID)
+  local yield = k and k.yield
+  if not yield then return nil end
+  if k.outcomes then return k.outcomes end
+  local out, sum = {}, 0
+  for _, y in ipairs(yield) do
+    local least, most = unpack(RANGE[y[3]])
+    for count = least, most do
+      out[#out + 1] = { math.floor(count * (D.MaterialPrice(y[1]) or 0) * KEEP), y[2] / (most - least + 1) }
+    end
+    sum = sum + y[2]
+  end
+  for _, o in ipairs(out) do o[2] = o[2] / sum end
+  table.sort(out, function(a, b) return a[1] > b[1] end)
+  k.outcomes = out
+  return out
+end
+
+-- The chance, in percent, that one bought at this price makes a profit.
+function D.Chance(itemID, price)
+  local sum = 0
+  for _, o in ipairs(outcomes(itemID) or {}) do
+    if o[1] > price then sum = sum + o[2] end
+  end
+  return math.floor(sum * 100 + 0.5)
+end
+
+-- What you keep at least, with this chance in percent. 100: at worst.
+function D.AtLeast(itemID, percent)
+  local out, sum = outcomes(itemID), 0
+  for _, o in ipairs(out or {}) do
+    sum = sum + o[2] * 100
+    if sum >= percent - 0.5 then return o[1] end
+  end
+  return out and out[#out][1] or nil
 end
 
 -- What Auctionator thinks, when it's turned on, to compare.
@@ -100,15 +163,15 @@ function D.Explain(tooltip, itemID)
   local value, yield, missing = D.Value(itemID)
   if not value then return end
   tooltip:AddLine(" ")
-  tooltip:AddDoubleLine("Disenchants into", ns.Money(value), 0.85, 0.56, 0.29, 1, 1, 1)
+  tooltip:AddDoubleLine("Disenchants into", ns.TipMoney(value), 1, 0.82, 0, 1, 1, 1)
   for _, y in ipairs(yield) do
     local name = ns.ItemInfo(y[1]) or ("item " .. y[1])
     local price = D.MaterialPrice(y[1])
     local count = y[3] == math.floor(y[3]) and tostring(y[3]) or ("%.1f"):format(y[3])
     tooltip:AddDoubleLine(("%d%%  %sx %s"):format(y[2] * 100 + 0.5, count, name),
-      price and ns.Money(price) .. " each" or "|cffff8040no price|r", 0.8, 0.8, 0.8, 0.8, 0.8, 0.8)
+      price and ns.TipMoney(price) .. " each" or "|cffff8040no price|r", 0.8, 0.8, 0.8, 0.8, 0.8, 0.8)
   end
   if missing then tooltip:AddLine("Materials without a price count as nothing. Scan to price them.", 1, 0.5, 0.25, true) end
   local theirs = D.AuctionatorValue(itemID)
-  if theirs then tooltip:AddDoubleLine("Auctionator says", ns.Money(theirs), 0.6, 0.6, 0.6, 0.6, 0.6, 0.6) end
+  if theirs then tooltip:AddDoubleLine("Auctionator says", ns.TipMoney(theirs), 0.6, 0.6, 0.6, 0.6, 0.6, 0.6) end
 end

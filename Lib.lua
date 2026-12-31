@@ -1,7 +1,7 @@
 -- Common code, the same file in Auction Sage, Auction Sage Ledger and Auction
 -- Sage Share so that each works alone. If several are installed, the newest
 -- copy is used by all. Change it in all three and raise VERSION.
-local VERSION = 4
+local VERSION = 6
 if AuctionSageLib and AuctionSageLib.VERSION >= VERSION then return end
 AuctionSageLib = AuctionSageLib or {}
 local AS = AuctionSageLib
@@ -68,78 +68,161 @@ function AS.HouseKey(id) return id and (AS.GetRegion() .. ":" .. id) end
 -- The market a character normally uses.
 function AS.HomeKey() return AS.HouseKey(AS.HouseID(UnitFactionGroup("player"))) end
 
--- listings: array of { unitPrice, count }.
--- Market value = average price of the cheapest 15% of units, so one silly
--- lowball or a wall of overpriced listings doesn't move it much.
--- internal/market/market.go has the same calculation; keep them in step.
-function AS.Summarise(listings)
-  table.sort(listings, function(a, b) return a[1] < b[1] end)
-  local qty = 0
-  for i = 1, #listings do qty = qty + listings[i][2] end
-  local want = math.max(1, math.ceil(qty * 15 / 100))
-  local left, sum = want, 0
-  for i = 1, #listings do
-    local take = math.min(left, listings[i][2])
-    sum = sum + take * listings[i][1]
-    left = left - take
-    if left == 0 then break end
-  end
-  return listings[1][1], math.floor(sum / want), qty
+-- Prices stay in the text they're saved as, and are read from it one item at a
+-- time: unpacked, a scan takes several megabytes. Your scans are
+-- "id,min,market,qty;" by rising id; app data adds ",ageMinutes,sources".
+-- AS.pricesAt goes up whenever a price may have changed.
+AS.pricesAt = AS.pricesAt or 0
+
+local function entryAt(text, id, at)
+  local min, market, qty, extra = text:match("^" .. id .. ",(%d+),(%d+),(%d+)([^;]*);", at)
+  if min then return tonumber(min), tonumber(market), tonumber(qty), extra end
 end
 
--- Local scans are "id,min,market,qty;". App data adds ",ageMinutes,sources".
-function AS.Decode(blob, time)
-  local out = {}
-  for id, min, market, qty, extra in blob:gmatch("(%d+),(%d+),(%d+),(%d+)([^;]*);") do
-    local age, sources = extra:match("^,(%d+),(%d+)$")
-    out[tonumber(id)] = {
-      min = tonumber(min), market = tonumber(market), qty = tonumber(qty),
-      t = time - (tonumber(age) or 0) * 60, sources = tonumber(sources),
-    }
+-- Halves the text until little is left, then reads on from there.
+local NEAR = 256
+local function findEntry(text, id)
+  local from, to = 1, #text -- from is always where an item starts
+  while to - from > NEAR do
+    local middle = math.floor((from + to) / 2)
+    local stop = text:find(";", middle, true)
+    local other = stop and stop < to and tonumber(text:match("^%d+", stop + 1))
+    if not other then break end
+    if other == id then return entryAt(text, id, stop + 1) end
+    if other < id then from = stop + 1 else to = middle end
   end
-  return out
+  while true do
+    local other, nextOne = text:match("^(%d+)[^;]*;()", from)
+    other = tonumber(other)
+    if not other or other > id then break end
+    if other == id then return entryAt(text, id, from) end
+    from = nextOne
+  end
+  -- In case the text isn't in order.
+  if entryAt(text, id, 1) then return entryAt(text, id, 1) end
+  local at = text:find(";" .. id .. ",", 1, true)
+  if at then return entryAt(text, id, at + 1) end
 end
 
+-- The items looked at lately, for each market's text; false: not in it.
+local KEEP = 300
 local cache = { mine = {}, app = {} }
 
-function AS.ForgetCache(key) cache.mine[key] = nil end
-
-local function load(kind, key, record)
-  if not record then return nil end
-  local c = cache[kind][key]
-  if not c then
-    c = AS.Decode(record.items, record.t)
-    cache[kind][key] = c
-  end
-  return c
+function AS.ForgetCache(key)
+  cache.mine[key] = nil
+  AS.pricesAt = AS.pricesAt + 1
 end
 
--- Newest price wins, whether it came from your own scan or the server.
+local function readPrice(kind, key, record, id)
+  if not record then return nil end
+  local c = cache[kind][key]
+  if not c or c.text ~= record.items or c.n >= KEEP then
+    c = { text = record.items, n = 0, prices = {} }
+    cache[kind][key] = c
+  end
+  local p = c.prices[id]
+  if p == nil then
+    local min, market, qty, extra = findEntry(record.items, id)
+    if min then
+      local age, sources = extra:match("^,(%d+),(%d+)$")
+      p = { min = min, market = market, qty = qty, t = record.t - (tonumber(age) or 0) * 60, sources = tonumber(sources) }
+    else
+      p = false
+    end
+    c.prices[id] = p
+    c.n = c.n + 1
+  end
+  return p or nil
+end
+
+local function records(key)
+  local db = AS.ScanDB()
+  return db and db.scans and db.scans[key], AuctionSageAppData and AuctionSageAppData.houses[key]
+end
+
+-- Lowest prices seen when looking items up, kept apart from the scan so that
+-- shared scans stay whole: db.live[key][itemID] = { min, t, market, qty }.
+-- market and qty only for items the scan didn't have.
+local function liveAt(key)
+  local db = AS.ScanDB()
+  return db and db.live and db.live[key]
+end
+
+-- partial: only one version of the item was looked at (a random suffix), so
+-- it can lower the price but not raise it.
+function AS.SetLive(key, itemID, min, partial, market, qty)
+  local db = AS.ScanDB()
+  if not (db and key and itemID and min and min > 0) then return end
+  local p = AS.GetPrice(itemID, key)
+  if not p and (partial or not market) then return end
+  if p and partial and min >= p.min then return end
+  db.live = db.live or {}
+  db.live[key] = db.live[key] or {}
+  local own = not p or p.looked -- not in any scan
+  db.live[key][itemID] = { min = min, t = GetServerTime(),
+    market = own and (market or p.market) or nil, qty = own and (qty or p.qty) or nil }
+  AS.pricesAt = AS.pricesAt + 1
+end
+
+-- A new scan has newer prices.
+function AS.ForgetLive(key)
+  local db = AS.ScanDB()
+  if db and db.live then db.live[key] = nil end
+  AS.pricesAt = AS.pricesAt + 1
+end
+
+-- p with the lowest price seen since. minT: when that was.
+local function withLive(p, seen)
+  if not seen or (p and p.t > seen.t) then return p end
+  if p then
+    return { min = seen.min, minT = seen.t, market = p.market, qty = p.qty, t = p.t, sources = p.sources }
+  end
+  if not seen.market then return nil end
+  return { min = seen.min, minT = seen.t, market = seen.market, qty = seen.qty or 0, t = seen.t, looked = true }
+end
+
+-- Newest price wins, whether it came from your own scan, the server, or
+-- looking the item up.
 function AS.GetPrice(itemID, key)
   key = key or AS.HomeKey()
   if not key then return nil end
-  local db = AS.ScanDB()
-  local mine = load("mine", key, db and db.scans and db.scans[key])
-  local app = load("app", key, AuctionSageAppData and AuctionSageAppData.houses[key])
-  mine, app = mine and mine[itemID], app and app[itemID]
-  if mine and (not app or mine.t >= app.t) then return mine, "your scan" end
-  if app then return app, "shared" end
+  local scan, shared = records(key)
+  local mine, app = readPrice("mine", key, scan, itemID), readPrice("app", key, shared, itemID)
+  local p, source = app, "shared"
+  if mine and (not app or mine.t >= app.t) then p, source = mine, "your scan" end
+  local live = liveAt(key)
+  local out = withLive(p, live and live[itemID])
+  if out then return out, p and source or "looked up" end
 end
 
--- Every price known at a market: { [itemID] = price }, the newer of your
--- scan and the shared prices for each item.
-function AS.AllPrices(key)
+-- The lowest price of every item known at a market: { [itemID] = copper }, from
+-- the same place AS.GetPrice takes it.
+function AS.LowestPrices(key)
   key = key or AS.HomeKey()
   if not key then return {} end
-  local db = AS.ScanDB()
-  local mine = load("mine", key, db and db.scans and db.scans[key])
-  local app = load("app", key, AuctionSageAppData and AuctionSageAppData.houses[key])
+  local scan, shared = records(key)
   local out = {}
-  for id, p in pairs(app or {}) do out[id] = p end
-  for id, p in pairs(mine or {}) do
-    if not out[id] or p.t >= out[id].t then out[id] = p end
+  if scan then
+    for id, min in scan.items:gmatch("(%d+),(%d+)[^;]*;") do out[tonumber(id)] = tonumber(min) end
+  end
+  if shared then
+    for id, min, age in shared.items:gmatch("(%d+),(%d+),%d+,%d+,?(%d*)[^;]*;") do
+      id = tonumber(id)
+      if not out[id] or shared.t - (tonumber(age) or 0) * 60 > scan.t then out[id] = tonumber(min) end
+    end
+  end
+  for id in pairs(liveAt(key) or {}) do
+    local p = AS.GetPrice(id, key)
+    out[id] = p and p.min
   end
   return out
+end
+
+function AS.HasPrices(key)
+  key = key or AS.HomeKey()
+  if not key then return false end
+  local scan, shared = records(key)
+  return (scan and scan.items ~= "") or (shared and shared.items ~= "") or next(liveAt(key) or {}) ~= nil
 end
 
 function AS.Ago(t)

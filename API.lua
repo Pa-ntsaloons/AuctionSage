@@ -24,16 +24,19 @@ function API.GetMarketValue(itemID)
   return p and p.market or nil
 end
 
--- { min, market, qty, time, source } or nil.
+-- { min, market, qty, time, source, minTime } or nil. minTime: when min was
+-- seen, if an item was looked up after the scan.
 function API.GetPriceInfo(itemID)
   local p, source = AS.GetPrice(itemID)
   if not p then return nil end
-  return { min = p.min, market = p.market, qty = p.qty, time = p.t, source = source }
+  return { min = p.min, market = p.market, qty = p.qty, time = p.t, source = source, minTime = p.minT or p.t }
 end
 
--- Auction Sage puts the lowest price and market value in item tooltips, so
--- addons can leave out the same line.
-function API.ShowsTooltipPrice(itemID) return API.GetPrice(itemID) ~= nil end
+-- Whether Auction Sage puts the lowest price in this item's tooltip (it can be
+-- turned off), so addons can leave out the same line.
+function API.ShowsTooltipPrice(itemID)
+  return ns.TooltipShows("lowest") and API.GetPrice(itemID) ~= nil or false
+end
 
 -- When your own scan was (server time), or nil.
 function API.LastScan()
